@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "impl.h"
+#include "write_watch.h"
 
 namespace gh2render {
 
@@ -542,6 +543,11 @@ std::string Renderer::StatsLine() const {
     }
     std::snprintf(p, sizeof p, "\n    textures: %.0f ms re-hashing what the draws use (every frame), %.0f ms decoding %.0f MB of changed ones", impl_->tex_hash_ns.load() / 1e6, impl_->tex_decode_ns.load() / 1e6,
                   impl_->tex_decode_bytes.load() / 1048576.0);
+    line += p;
+    const WriteWatch::Stats watch = WriteWatch::GetStats();
+    std::snprintf(p, sizeof p, "\n    write watch: %s; %llu checks answered without reading, %llu pages written (faults) and %llu released (file reads, protection changes), %llu pages armed, %llu refused, %llu textures back to hashing, %llu changes only the safety hash saw",
+                  WriteWatch::Active() ? "on" : "off", (unsigned long long)impl_->tex_watch_skips.load(), (unsigned long long)watch.faults, (unsigned long long)watch.touches, (unsigned long long)watch.armed_pages,
+                  (unsigned long long)watch.arm_failures, (unsigned long long)impl_->tex_watch_hot.load(), (unsigned long long)impl_->tex_watch_missed.load());
     line += p;
   }
   {
