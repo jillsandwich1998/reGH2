@@ -23,6 +23,8 @@
   handshake as `gh2game.dll` on Windows; `native/tools/build_game_module.py --os linux`, no CMake). Measured on the development PC: install
   113 s -> 78 s, 192 -> 109 compile steps; AppImage 231 -> 183 MB (CMake and most of the SDK left out). Games installed by an older version
   are rebuilt once (Rebuild the game). `install --full` keeps the whole CMake build (development, packaging).
+* Faster texture checks on Linux (contributed by luisboch, PR #1): the guest's writes to texture pages are tracked, so textures are no longer hashed every
+  frame (a song on an i5-1235U with Iris Xe went from 49-56 to 59-60 fps). `GH2_TEX_WATCH=0` turns it off. Linux x86-64 only; Windows keeps hashing as before.
 
 **Fixed**
 * Linux: stutter when a menu screen loads (frames of up to 0.15 s). Every guest allocation that committed memory inside an existing reservation made the runtime read and parse all of /proc/self/maps to check the range; SDK patch 0014 checks it one mapping at a time with the PROCMAP_QUERY lookup (or the protection table on kernels older than 6.11). Measured on the autostart run: longest menu frame 151-159 ms -> 46-56 ms, the 61 ms frame at the start of the song is gone. Windows was never affected.
