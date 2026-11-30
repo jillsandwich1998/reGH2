@@ -15,7 +15,7 @@ if(NOT TARGET gh2plat_sdl3)
     include("${CMAKE_CURRENT_LIST_DIR}/../sdl3.cmake")
 endif()
 
-add_library(gh2plat_input STATIC guitar_classifier.cpp input_core.cpp)
+add_library(gh2plat_input STATIC guitar_classifier.cpp guitar_map.cpp input_core.cpp)
 target_include_directories(gh2plat_input PUBLIC "${CMAKE_CURRENT_LIST_DIR}")
 target_link_libraries(gh2plat_input PUBLIC gh2plat_sdl3 gh2os)
 target_compile_options(gh2plat_input PRIVATE -Wall -Wextra)

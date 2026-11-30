@@ -25,7 +25,11 @@
 #include <thread>
 #include <vector>
 
+#include <linux/input.h>
+#include <unistd.h>
+
 #include "guitar_classifier.h"
+#include "guitar_map.h"
 #include "input_core.h"
 #include "snapshot_slot.h"
 #include "uinput_guitar.h"
@@ -457,6 +461,188 @@ void TestCoreWithVirtualDevices() {
   Check(!core.running(), "core stops cleanly");
 }
 
+// ---------------------------------------------------------------------------------------------------------------- guitar map
+void TestGuitarMap() {
+  std::printf("== guitar map (the launcher's mapper)\n");
+  const std::string text =
+      "# comment\n[0300aaaa12ba00000001000000000000]\nname = Les Paul\nids = 12ba:0100\ngreen = b1\nred = b2\nstrum_up = h0.up\nstrum_down = h0.down\n"
+      "orange = a3 0 32767\nwhammy = a2 -32768 32767\ntilt = a5 1000 -11000\nyellow = a2 5 5\nblue = q7\n[]\n";
+  const auto maps = ParseGuitarMaps(text);
+  Check(maps.size() == 1 && maps[0].name == "Les Paul" && maps[0].vendor == 0x12ba && maps[0].product == 0x0100, "parse: one section, name and ids");
+  if (maps.size() != 1) return;
+  const GuitarMap& m = maps[0];
+  auto out = [&](MapOutput o) { return m.out[static_cast<int>(o)]; };
+  Check(out(MapOutput::kGreen) == MapSource{MapSource::kButton, 1, 0, 0, 0} && out(MapOutput::kStrumDown) == MapSource{MapSource::kHat, 0, 4, 0, 0} &&
+            out(MapOutput::kTilt) == MapSource{MapSource::kAxis, 5, 0, 1000, -11000},
+        "parse: buttons, hat directions, axes with rest/full");
+  Check(out(MapOutput::kYellow).kind == MapSource::kNone && out(MapOutput::kBlue).kind == MapSource::kNone, "parse: an axis with rest == full and an unknown source are ignored");
+  Check(ParseGuitarMaps(SerializeGuitarMaps(maps)) == maps, "serialize -> parse gives the same maps");
+
+  RawJoystick raw;
+  raw.num_buttons = 13, raw.num_hats = 1, raw.num_axes = 6;
+  raw.axes[2] = -32768;
+  raw.axes[5] = 1000;
+  PadState p = ApplyGuitarMap(m, raw);
+  Check(p.buttons == 0 && p.rx == -32768 && p.ry == -32768 && p.lx == 0 && p.left_trigger == 0, "at rest: no buttons, whammy and tilt at -32768 (an idle X-plorer)", Describe(p));
+  raw.buttons = 1u << 1 | 1u << 2;
+  raw.hats[0] = 1;
+  raw.axes[2] = 32767;
+  raw.axes[5] = -11000;
+  raw.axes[3] = 20000;
+  p = ApplyGuitarMap(m, raw);
+  Check(p.buttons == (0x1000 | 0x2000 | 0x0001 | 0x0100) && p.rx == 32767 && p.ry == 32767, "full: frets, strum, axis -> digital (orange above half), whammy and inverted tilt at 32767", Describe(p));
+  raw.axes[2] = 0;
+  raw.axes[5] = -30000;
+  raw.axes[3] = 10000;
+  p = ApplyGuitarMap(m, raw);
+  Check(std::abs(p.rx - 0) <= 1 && p.ry == 32767 && !(p.buttons & 0x0100), "half whammy is 0, tilt past full clamps, axis below half is not pressed", Describe(p));
+  raw.axes[5] = 5000;   // the other way from rest
+  Check(ApplyGuitarMap(m, raw).ry == -32768, "tilt moved away from full clamps at rest");
+  GuitarMap empty;
+  Check(ApplyGuitarMap(empty, raw).rx == -32768 && ApplyGuitarMap(empty, raw).ry == -32768, "unmapped whammy / tilt stay at rest");
+  RawJoystick few = raw;
+  few.num_axes = 2;
+  Check(ApplyGuitarMap(m, few).rx == -32768, "an axis the device does not have reads as rest");
+
+  // detection
+  RawJoystick before;
+  before.num_buttons = 13, before.num_hats = 1, before.num_axes = 6;
+  RawJoystick now = before;
+  MapSource s;
+  now.axes[4] = 3000;
+  Check(!DetectSource(before, now, 5000, &s) && !DetectSource(before, now, 0, &s), "detect: small axis noise is not a control");
+  now.buttons = 1u << 7;
+  Check(DetectSource(before, now, 0, &s) && s == MapSource{MapSource::kButton, 7, 0, 0, 0}, "detect: a new button press");
+  before.buttons = 1u << 7;
+  Check(!DetectSource(before, now, 0, &s), "detect: a button held since the prompt is not an answer");
+  now.hats[0] = 8;
+  Check(DetectSource(before, now, 0, &s) && s == MapSource{MapSource::kHat, 0, 8, 0, 0}, "detect: a hat direction");
+  now = before;
+  now.axes[5] = -12000;
+  Check(!DetectSource(before, now, 0, &s), "detect: axes are ignored by the fret prompts (threshold 0)");
+  Check(DetectSource(before, now, 5000, &s) && s == MapSource{MapSource::kAxis, 5, 0, 0, -12000}, "detect: the axis that moved, rest = before, full = now");
+
+  // lookup
+  std::vector<GuitarMap> two = maps;
+  two.push_back(m);
+  two[1].guid = "other";
+  two[1].name = "Other";
+  Check(FindGuitarMap(two, "other", 0, 0, "") == &two[1], "find: by GUID");
+  Check(FindGuitarMap(two, "unknown", 0x12ba, 0x0100, "Les Paul") == &two[0], "find: by vendor:product and name when the GUID differs");
+  Check(FindGuitarMap(two, "unknown", 0x12ba, 0x0100, "Something else") == nullptr, "find: nothing for another name");
+
+  // automatic maps: the X-plorer's SDL mapping (README) and the raw layout reproduce what ReadGamepad / ReadRaw give
+  GuitarMap x;
+  Check(MapFromSdlMapping("030000005e0400002a07000000000000,X-plorer,a:b0,b:b1,back:b6,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b8,"
+                          "leftshoulder:b4,leftstick:b9,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b10,righttrigger:a5,rightx:a3,"
+                          "righty:a4,start:b7,x:b2,y:b3,platform:Linux,", &x),
+        "automatic map from the X-plorer's SDL mapping");
+  RawJoystick xr;
+  xr.num_buttons = 11, xr.num_hats = 1, xr.num_axes = 6;
+  bool same = true;
+  std::mt19937 rng(7);
+  for (int i = 0; i < 2000; ++i) {
+    xr.buttons = rng() & 0x7FF;
+    xr.hats[0] = static_cast<uint8_t>(1u << (rng() % 4)) & 0xF;
+    for (int a = 0; a < 6; ++a) xr.axes[a] = static_cast<int16_t>(static_cast<int>(rng() % 65536) - 32768);
+    const PadState got = ApplyGuitarMap(x, xr);
+    uint16_t want = 0;   // ReadGamepad with SDL's mapping above (guide off)
+    const uint16_t bits[] = {0x1000, 0x2000, 0x4000, 0x8000, 0x0100, 0, 0x0020, 0x0010, 0, 0, 0};   // b0..b10: a b x y lb rb back start guide ls rs
+    for (int b = 0; b < 11; ++b)
+      if (xr.buttons >> b & 1) want |= bits[b];
+    if (xr.hats[0] & 1) want |= 0x0001;
+    if (xr.hats[0] & 4) want |= 0x0002;
+    if (xr.hats[0] & 8) want |= 0x0004;
+    if (xr.hats[0] & 2) want |= 0x0008;
+    const int16_t want_rx = xr.axes[3], want_ry = static_cast<int16_t>(~xr.axes[4]);
+    if (got.buttons != want || got.rx != want_rx || got.ry != want_ry) {
+      if (same) std::printf("   first difference: raw rx %d ry %d -> got %s, want btn=%04x r=(%d,%d)\n", xr.axes[3], xr.axes[4], Describe(got).c_str(), want, want_rx, want_ry);
+      same = false;
+    }
+  }
+  Check(same, "the X-plorer's automatic map gives the game the same frets, strum, d-pad, start/back, whammy and tilt (2000 random states; the right shoulder, sticks and triggers are not guitar controls)");
+  const GuitarMap raw_map = MapFromRawLayout(1);
+  bool raw_same = true;
+  for (int i = 0; i < 2000; ++i) {
+    xr.num_buttons = 15;
+    xr.buttons = rng() & 0x7FFF & ~((1u << 11) | (1u << 12) | (1u << 13) | (1u << 14) | (1u << 5) | (1u << 7) | (1u << 8) | (1u << 10));
+    xr.hats[0] = static_cast<uint8_t>(1u << (rng() % 4));
+    for (int a = 0; a < 6; ++a) xr.axes[a] = static_cast<int16_t>(static_cast<int>(rng() % 65536) - 32768);
+    const PadState got = ApplyGuitarMap(raw_map, xr);
+    uint16_t want = 0;
+    const uint16_t bits[] = {0x1000, 0x2000, 0x4000, 0x8000, 0x0020, 0, 0x0010, 0, 0, 0x0100};
+    for (int b = 0; b < 10; ++b)
+      if (xr.buttons >> b & 1) want |= bits[b];
+    if (xr.hats[0] & 1) want |= 0x0001;
+    if (xr.hats[0] & 4) want |= 0x0002;
+    if (xr.hats[0] & 8) want |= 0x0004;
+    if (xr.hats[0] & 2) want |= 0x0008;
+    if (got.buttons != want || got.rx != xr.axes[2] || got.ry != static_cast<int16_t>(~xr.axes[3])) raw_same = false;
+  }
+  Check(raw_same, "the raw layout's automatic map gives the game what ReadRaw gives (2000 random states)");
+  GuitarMap half;
+  MapFromSdlMapping("g,n,righty:+a5,rightx:-a2~,a:+a1", &half);
+  Check(half.out[static_cast<int>(MapOutput::kTilt)] == MapSource{MapSource::kAxis, 5, 0, 32767, 0} &&
+            half.out[static_cast<int>(MapOutput::kWhammy)] == MapSource{MapSource::kAxis, 2, 0, -32768, 0} &&
+            half.out[static_cast<int>(MapOutput::kGreen)] == MapSource{MapSource::kAxis, 1, 0, 0, 32767},
+        "SDL half axes and inversion become rest / full");
+}
+
+// The core reads a mapped controller through its map, whatever SDL's own gamepad mapping says.
+void TestCoreWithGuitarMap() {
+  std::printf("== core with a guitar map (virtual PS3-like guitar: whammy and tilt on axes the raw layout does not use)\n");
+  InputCore::Options opt;
+  opt.log = LogLine;
+  Check(InputCore::InitSdl(opt), "SDL gamepad subsystem starts", SDL_GetError());
+  Virtual g;
+  // typed GAMEPAD: SDL gives a virtual gamepad a mapping of its own, which the map must win over
+  Check(g.Attach("GH2 selftest les paul", SDL_JOYSTICK_TYPE_GAMEPAD, 6, 13, 1, 0x7a57, 0x0003), "attach a virtual gamepad-typed guitar", SDL_GetError());
+  char guid[40] = {};
+  SDL_GUIDToString(SDL_GetJoystickGUIDForID(g.id), guid, sizeof guid);
+  GuitarMap m;
+  m.guid = guid;
+  m.name = "GH2 selftest les paul";
+  m.vendor = 0x7a57, m.product = 0x0003;
+  m.out[static_cast<int>(MapOutput::kGreen)] = {MapSource::kButton, 1, 0, 0, 0};
+  m.out[static_cast<int>(MapOutput::kStart)] = {MapSource::kButton, 9, 0, 0, 0};
+  m.out[static_cast<int>(MapOutput::kStrumUp)] = {MapSource::kHat, 0, 1, 0, 0};
+  m.out[static_cast<int>(MapOutput::kWhammy)] = {MapSource::kAxis, 5, 0, -32768, 32767};
+  m.out[static_cast<int>(MapOutput::kTilt)] = {MapSource::kAxis, 4, 0, 0, -20000};
+  const std::string path = "/tmp/gh2_selftest_guitar_maps_" + std::to_string(getpid()) + ".ini";
+  Check(SaveGuitarMaps(path, {m}), "write the map file");
+  opt.map_file = path;
+  g.Axis(5, -32768);
+  g.Axis(4, 0);
+  InputCore core;
+  Check(core.Start(opt), "polling thread starts with the map file");
+  DeviceInfo info;
+  if (FindDevice(core, "GH2 selftest les paul", &info)) {
+    Check(info.mapped && info.cls.kind == DeviceKind::kGuitar && info.cls.evidence == Evidence::kUserMap && info.cls.xinput_subtype == 6,
+          "mapped: opened raw through the map, guitar (player's map), sub-type 6");
+    bool ok = WaitState(core, info.serial, [](const PadState& p) { return p.buttons == 0 && p.rx == -32768 && p.ry == -32768; });
+    Check(ok, "mapped, idle: whammy and tilt at rest");
+    g.Button(1, true);
+    g.Hat(SDL_HAT_UP);
+    ok = WaitState(core, info.serial, [](const PadState& p) { return p.buttons == (0x1000 | 0x0001); });
+    g.Button(1, false);
+    g.Hat(SDL_HAT_CENTERED);
+    g.Axis(5, 32767);
+    g.Axis(4, -20000);
+    ok &= WaitState(core, info.serial, [](const PadState& p) { return p.buttons == 0 && p.rx == 32767 && p.ry == 32767; });
+    g.Axis(4, -10000);
+    ok &= WaitState(core, info.serial, [](const PadState& p) { return std::abs(p.ry) <= 1; });
+    Sample s;
+    core.Read(info.serial, &s);
+    Check(ok, "mapped: green + strum from button 1 / hat, whammy from axis 5, inverted tilt from axis 4", Describe(s.pad));
+  } else {
+    Check(false, "mapped virtual guitar shows up in the core");
+  }
+  core.Stop();
+  g.Detach();
+  InputCore::QuitSdl();
+  std::remove(path.c_str());
+}
+
 // ---------------------------------------------------------------------------------------------------------------- list
 int List(double seconds) {
   InputCore::Options opt;
@@ -694,6 +880,18 @@ int Script(const std::string& steps, double delay_s, double hold_s) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1000));
       guitar.SetButton(UinputGuitar::kStart, false);
       guitar.SetButton(UinputGuitar::kBack, false);
+    } else if (st.name.rfind("abs", 0) == 0) {   // "absCODE=VALUE": set one axis and leave it there (e.g. abs2=255: ABS_Z full)
+      const size_t eq = st.name.find('=');
+      if (eq != std::string::npos) guitar.SetAbs(std::atoi(st.name.c_str() + 3), std::atoi(st.name.c_str() + eq + 1));
+    } else if (st.name == "whammy" || st.name == "tilt") {   // full for 1.6 s (the mapper follows an axis for 1.2 s)
+      const int code = st.name == "whammy" ? ABS_RX : ABS_RY;
+      guitar.SetAbs(code, 32767);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+      guitar.SetAbs(code, -32768);
+    } else if (st.name == "left" || st.name == "right") {
+      guitar.SetAbs(ABS_HAT0X, st.name == "left" ? -1 : 1);
+      std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      guitar.SetAbs(ABS_HAT0X, 0);
     } else if (st.name == "down" || st.name == "up") {
       guitar.SetStrum(st.name == "down" ? 1 : -1);
       std::this_thread::sleep_for(std::chrono::milliseconds(120));
@@ -711,15 +909,177 @@ int Script(const std::string& steps, double delay_s, double hold_s) {
   return 0;
 }
 
+// The mapper's flow against a real kernel device: a uinput guitar with PS3 ids (12ba:0100) whose whammy and tilt are on ABS_Z / ABS_RZ,
+// learned with DetectSource the way the launcher does, saved, then read back by a core started with the map.
+int MapperE2E() {
+  UinputGuitar g;   // before SDL starts, as in e2e: SDL enumerates it at init
+  const std::string name = "GH2 selftest PS3 guitar";
+  if (!g.Create(name, 0x12ba, 0x0100, 0x0110)) {
+    std::fprintf(stderr, "uinput: %s\n", g.error().c_str());
+    return 1;
+  }
+  InputCore::Options opt;
+  opt.log = LogLine;
+  if (!InputCore::InitSdl(opt)) return 1;
+  SDL_Joystick* js = nullptr;
+  for (int i = 0; i < 300 && !js; ++i) {
+    SDL_UpdateJoysticks();
+    int n = 0;
+    SDL_JoystickID* ids = SDL_GetJoysticks(&n);
+    for (int k = 0; k < n && !js; ++k)
+      if (const char* nm = SDL_GetJoystickNameForID(ids[k]); nm && name == nm) js = SDL_OpenJoystick(ids[k]);
+    SDL_free(ids);
+    if (!js) Sleep(10);
+  }
+  Check(js != nullptr, "SDL sees the uinput PS3-like guitar");
+  if (!js) return 1;
+  Sleep(100);
+  auto read = [&](RawJoystick* r) {
+    Sleep(30);
+    SDL_UpdateJoysticks();
+    ReadRawJoystick(js, r);
+  };
+  GuitarMap m;
+  char guid[40] = {};
+  SDL_GUIDToString(SDL_GetJoystickGUID(js), guid, sizeof guid);
+  m.guid = guid;
+  m.name = name;
+  m.vendor = 0x12ba, m.product = 0x0100;
+  RawJoystick before, now;
+  MapSource s;
+  bool ok = true;
+  auto learn = [&](MapOutput o, int threshold, const std::function<void()>& act, const std::function<void()>& undo) {
+    read(&before);
+    act();
+    read(&now);
+    const bool found = DetectSource(before, now, threshold, &s);
+    std::printf("   %s -> %s\n", MapOutputLabel(o), found ? DescribeSource(s).c_str() : "nothing");
+    ok &= found;
+    if (found) m.out[static_cast<int>(o)] = s;
+    undo();
+  };
+  learn(MapOutput::kGreen, 0, [&] { g.SetButton(UinputGuitar::kGreen, true); }, [&] { g.SetButton(UinputGuitar::kGreen, false); });
+  learn(MapOutput::kRed, 0, [&] { g.SetButton(UinputGuitar::kRed, true); }, [&] { g.SetButton(UinputGuitar::kRed, false); });
+  learn(MapOutput::kStrumUp, 0, [&] { g.SetStrum(-1); }, [&] { g.SetStrum(0); });
+  learn(MapOutput::kWhammy, 5000, [&] { g.SetAbs(ABS_Z, 255); }, [&] { g.SetAbs(ABS_Z, 125); });
+  learn(MapOutput::kTilt, 5000, [&] { g.SetAbs(ABS_RZ, 0); }, [&] { g.SetAbs(ABS_RZ, 132); });
+  Check(ok && m.out[static_cast<int>(MapOutput::kWhammy)].kind == MapSource::kAxis && m.out[static_cast<int>(MapOutput::kTilt)].kind == MapSource::kAxis &&
+            m.out[static_cast<int>(MapOutput::kWhammy)].index != m.out[static_cast<int>(MapOutput::kTilt)].index,
+        "learned: two buttons, the strum hat, whammy and tilt on two different axes");
+  SDL_CloseJoystick(js);
+  const std::string path = "/tmp/gh2_selftest_guitar_maps_e2e_" + std::to_string(getpid()) + ".ini";
+  Check(SaveGuitarMaps(path, {m}), "map saved");
+  std::printf("%s", SerializeGuitarMaps({m}).c_str());
+  opt.map_file = path;
+  InputCore core;
+  Check(core.Start(opt), "core starts with the map");
+  DeviceInfo info;
+  if (FindDevice(core, name, &info)) {
+    Check(info.mapped && info.cls.xinput_subtype == 6, "the PS3-like guitar is read through its map, sub-type 6");
+    bool r = WaitState(core, info.serial, [](const PadState& p) { return p.buttons == 0 && p.rx == -32768 && p.ry == -32768; });
+    Check(r, "idle: whammy and tilt at rest");
+    g.SetAbs(ABS_Z, 255);
+    g.SetAbs(ABS_RZ, 0);
+    g.SetButton(UinputGuitar::kRed, true);
+    r = WaitState(core, info.serial, [](const PadState& p) { return p.buttons == 0x2000 && p.rx == 32767 && p.ry == 32767; });
+    Sample smp;
+    core.Read(info.serial, &smp);
+    Check(r, "whammy down, neck up, red fret: RX and RY full, B pressed", Describe(smp.pad));
+    g.SetButton(UinputGuitar::kRed, false);
+    g.SetAbs(ABS_Z, 190);   // about halfway
+    r = WaitState(core, info.serial, [](const PadState& p) { return p.rx > -8000 && p.rx < 8000; });
+    core.Read(info.serial, &smp);
+    Check(r, "whammy halfway: RX near 0", Describe(smp.pad));
+  } else {
+    Check(false, "the core sees the mapped guitar");
+  }
+  core.Stop();
+  g.Destroy();
+  InputCore::QuitSdl();
+  std::remove(path.c_str());
+  std::printf("mapper-e2e: %s\n", g_failures ? "FAILED" : "PASSED");
+  return g_failures ? 1 : 0;
+}
+
+// The automatic map against a real kernel device: a uinput X-plorer clone read by the core WITHOUT a map, and the same device read raw
+// through AutoGuitarMap; every state the clone can take must give the game the same buttons, whammy and tilt.
+int AutomapE2E() {
+  UinputGuitar g;
+  const std::string name = "GH2 selftest automap clone";
+  if (!g.Create(name)) return std::fprintf(stderr, "uinput: %s\n", g.error().c_str()), 1;
+  InputCore::Options opt;
+  opt.log = LogLine;
+  if (!InputCore::InitSdl(opt)) return 1;
+  InputCore core;
+  core.Start(opt);
+  DeviceInfo info;
+  if (!FindDevice(core, name, &info)) {
+    Check(false, "the core sees the clone");
+    return 1;
+  }
+  const GuitarMap m = AutoGuitarMap(info.instance_id);
+  std::printf("%s", SerializeGuitarMaps({m}).c_str());
+  SDL_Joystick* js = SDL_OpenJoystick(info.instance_id);
+  struct Act {
+    const char* what;
+    std::function<void()> on, off;
+  };
+  const std::vector<Act> acts = {
+      {"idle", [] {}, [] {}},
+      {"green", [&] { g.SetButton(UinputGuitar::kGreen, true); }, [&] { g.SetButton(UinputGuitar::kGreen, false); }},
+      {"red", [&] { g.SetButton(UinputGuitar::kRed, true); }, [&] { g.SetButton(UinputGuitar::kRed, false); }},
+      {"yellow", [&] { g.SetButton(UinputGuitar::kYellow, true); }, [&] { g.SetButton(UinputGuitar::kYellow, false); }},
+      {"blue", [&] { g.SetButton(UinputGuitar::kBlue, true); }, [&] { g.SetButton(UinputGuitar::kBlue, false); }},
+      {"orange", [&] { g.SetButton(UinputGuitar::kOrange, true); }, [&] { g.SetButton(UinputGuitar::kOrange, false); }},
+      {"start", [&] { g.SetButton(UinputGuitar::kStart, true); }, [&] { g.SetButton(UinputGuitar::kStart, false); }},
+      {"back", [&] { g.SetButton(UinputGuitar::kBack, true); }, [&] { g.SetButton(UinputGuitar::kBack, false); }},
+      {"strum up", [&] { g.SetStrum(-1); }, [&] { g.SetStrum(0); }},
+      {"strum down", [&] { g.SetStrum(1); }, [&] { g.SetStrum(0); }},
+      {"d-pad left", [&] { g.SetAbs(ABS_HAT0X, -1); }, [&] { g.SetAbs(ABS_HAT0X, 0); }},
+      {"d-pad right", [&] { g.SetAbs(ABS_HAT0X, 1); }, [&] { g.SetAbs(ABS_HAT0X, 0); }},
+      {"whammy full", [&] { g.SetAbs(ABS_RX, 32767); }, [&] { g.SetAbs(ABS_RX, -32768); }},
+      {"whammy half", [&] { g.SetAbs(ABS_RX, 1000); }, [&] { g.SetAbs(ABS_RX, -32768); }},
+      {"tilt full", [&] { g.SetAbs(ABS_RY, 32767); }, [&] { g.SetAbs(ABS_RY, -32768); }},
+      {"tilt half", [&] { g.SetAbs(ABS_RY, -2000); }, [&] { g.SetAbs(ABS_RY, -32768); }},
+  };
+  int bad = 0;
+  for (const Act& a : acts) {
+    a.on();
+    Sleep(60);
+    Sample s;
+    core.Read(info.serial, &s);
+    SDL_UpdateJoysticks();
+    RawJoystick raw;
+    ReadRawJoystick(js, &raw);
+    const PadState mapped = ApplyGuitarMap(m, raw);
+    const bool ok = mapped.buttons == s.pad.buttons && mapped.rx == s.pad.rx && mapped.ry == s.pad.ry;
+    std::printf("   %-12s core %s | map %s %s\n", a.what, Describe(s.pad).c_str(), Describe(mapped).c_str(), ok ? "" : "<- DIFFERENT");
+    bad += !ok;
+    a.off();
+    Sleep(40);
+  }
+  Check(bad == 0, "automatic map == the core's own reading for every control of the clone", std::to_string(bad) + " different");
+  SDL_CloseJoystick(js);
+  core.Stop();
+  g.Destroy();
+  InputCore::QuitSdl();
+  std::printf("automap-e2e: %s\n", g_failures ? "FAILED" : "PASSED");
+  return g_failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
   const std::string cmd = argc > 1 ? argv[1] : "";
   if (cmd == "unit") {
     TestClassifier();
     TestSlotStress();
     TestCoreWithVirtualDevices();
+    TestGuitarMap();
+    TestCoreWithGuitarMap();
     std::printf("selftest: %s\n", g_failures ? "FAILED" : "PASSED");
     return g_failures ? 1 : 0;
   }
+  if (cmd == "mapper-e2e") return MapperE2E();
+  if (cmd == "automap-e2e") return AutomapE2E();
   if (cmd == "list") return List(argc > 2 ? std::atof(argv[2]) : 0);
   if (cmd == "e2e") {
     const int rc = E2E(argc > 2 ? std::atoi(argv[2]) : 600, argc > 3 ? std::atoi(argv[3]) : 1000);
@@ -731,6 +1091,6 @@ int main(int argc, char** argv) {
   if (cmd == "inject" && argc >= 5)
     return Inject(std::atoi(argv[2]), std::atof(argv[3]), argv[4], argc > 5 ? std::atof(argv[5]) : 3.0,
                   argc > 6 ? static_cast<uint16_t>(std::strtoul(argv[6], nullptr, 16)) : 0x4749, UinputGuitar::kOrange);
-  std::fprintf(stderr, "usage: gh2_input_selftest unit | list [SECONDS] | e2e [EVENTS] [HZ] | inject HZ SECONDS LOGFILE [DELAY_S] [PRODUCT_HEX] | play HZ SECONDS [DELAY_S] | script DELAY_S HOLD_S \"T:name,...\"\n");
+  std::fprintf(stderr, "usage: gh2_input_selftest unit | mapper-e2e | automap-e2e | list [SECONDS] | e2e [EVENTS] [HZ] | inject HZ SECONDS LOGFILE [DELAY_S] [PRODUCT_HEX] | play HZ SECONDS [DELAY_S] | script DELAY_S HOLD_S \"T:name,...\"\n");
   return 2;
 }

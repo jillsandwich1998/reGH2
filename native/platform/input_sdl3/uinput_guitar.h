@@ -19,6 +19,7 @@ class UinputGuitar {
   uint64_t SetButton(Button b, bool down);
   uint64_t SetStrum(int dir);     // -1 up, 0 none, +1 down  (ABS_HAT0Y)
   uint64_t SetWhammy(int16_t v);  // ABS_RX
+  uint64_t SetAbs(int code, int value);  // any of its axes (ABS_Z / ABS_RZ: 0..255, the others -32768..32767)
   const std::string& error() const { return error_; }
   std::string event_path() const { return event_path_; }
 

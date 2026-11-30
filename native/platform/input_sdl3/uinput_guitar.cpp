@@ -118,5 +118,6 @@ uint64_t UinputGuitar::Write(int type, int code, int value) {
 uint64_t UinputGuitar::SetButton(Button b, bool down) { return Write(EV_KEY, KeyOf(b), down ? 1 : 0); }
 uint64_t UinputGuitar::SetStrum(int dir) { return Write(EV_ABS, ABS_HAT0Y, dir); }
 uint64_t UinputGuitar::SetWhammy(int16_t v) { return Write(EV_ABS, ABS_RX, v); }
+uint64_t UinputGuitar::SetAbs(int code, int value) { return Write(EV_ABS, code, value); }
 
 }  // namespace gh2plat

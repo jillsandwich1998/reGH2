@@ -35,6 +35,7 @@ void Gh2InstallControllerAssignment(rex::Runtime* runtime);
 void Gh2StartLogoSkipWatcher(rex::Runtime* runtime);
 bool Gh2NativeInputSelected();
 void Gh2InstallNativeInput(rex::RuntimeConfig& config);
+void Gh2NativeInputConfigDir(const std::string& config_dir);
 bool Gh2NativeArenaSelected();
 bool Gh2InstallNativeArena();
 bool Gh2NativeAudioSelected();
@@ -96,7 +97,10 @@ class Gh2App : public rex::ReXApp {
     Gh2InstallRequestedContent(runtime());
   }
 
-  void OnConfigurePaths(rex::PathConfig& paths) override { config_path_ = paths.config_path; }
+  void OnConfigurePaths(rex::PathConfig& paths) override {
+    config_path_ = paths.config_path;
+    Gh2NativeInputConfigDir(config_path_.parent_path().string());
+  }
   void OnWindowPixelSizeChanged(uint32_t width, uint32_t height) override { Gh2NativeWindowResized(width, height); }
 
   // --gpu=native has no presenter: the menu's draw lists go to our drawer, which hands them to the renderer.

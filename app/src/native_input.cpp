@@ -21,7 +21,14 @@ REXCVAR_DEFINE_STRING(input_reader, "native", "GH2",
                       "driver, refreshed by the UI thread on every guest poll; kept as a fallback)")
     .allowed({"native", "sdk"});
 
+std::string Gh2GuitarMapPath(const std::string& config_dir) {
+  if (const char* p = std::getenv("GH2_GUITAR_MAPS"); p && *p) return p;
+  return config_dir.empty() ? std::string() : config_dir + "/guitar_maps.ini";
+}
+
 namespace {
+
+std::string g_config_dir;   // set by OnConfigurePaths, read when the reader starts (the window exists by then)
 
 using rex::X_RESULT;  // the X_ERROR_* / X_STATUS_* macros expand to casts to these
 using rex::X_STATUS;
@@ -51,6 +58,7 @@ class NativeDriver final : public rex::input::InputDriver {
       gh2plat::InputCore::Options options;
       options.guide_button = rex::cvar::GetFlagByName("guide_button") == "true";
       options.log = [](const char* line) { fprintf(stderr, "INPUT %s\n", line); };
+      options.map_file = Gh2GuitarMapPath(g_config_dir);
       if (!gh2plat::InputCore::InitSdl(options)) {
         fprintf(stderr, "INPUT native reader: SDL gamepad subsystem failed to start: %s\n", SDL_GetError());
         return;
@@ -193,3 +201,5 @@ void Gh2InstallNativeInput(rex::RuntimeConfig& config) {
     return system;
   };
 }
+
+void Gh2NativeInputConfigDir(const std::string& config_dir) { g_config_dir = config_dir; }

@@ -15,7 +15,10 @@
 #include <vector>
 
 #include "guitar_classifier.h"
+#include "guitar_map.h"
 #include "snapshot_slot.h"
+
+struct SDL_Joystick;
 
 namespace gh2plat {
 
@@ -28,6 +31,7 @@ struct DeviceInfo {
   uint16_t vendor = 0, product = 0, version = 0;
   Classification cls;
   bool raw_layout = false;   // no SDL gamepad mapping: read as a joystick in the standard (SDL HIDAPI) layout
+  bool mapped = false;       // read through the player's guitar map (guitar_map.h), whatever SDL's mapping says
   bool wireless = false;
   bool has_navigation = true;  // start/back/d-pad all exist (XInput caps NO_NAVIGATION otherwise)
   bool can_rumble = false;
@@ -46,6 +50,12 @@ struct CoreStats {
   std::vector<std::string> skipped;  // joysticks SDL lists that were not opened, with the reason
 };
 
+// The raw controls of an opened joystick (the mapper and mapped devices).
+void ReadRawJoystick(SDL_Joystick* joystick, RawJoystick* out);
+// The automatic map of a joystick (SDL_JoystickID): how the core reads it without a map (its SDL gamepad mapping, else the raw
+// standard layout), with its GUID, name and ids filled in. SDL must be initialised.
+GuitarMap AutoGuitarMap(uint32_t joystick_id);
+
 class InputCore {
  public:
   struct Options {
@@ -53,6 +63,7 @@ class InputCore {
     bool guide_button = false;           // pass the guide button on (the SDK's `guide_button` cvar)
     bool allow_background_events = true; // keep reading while the window has no focus; callers decide what to expose
     bool raw_fallback = true;            // open instruments SDL has no gamepad mapping for, standard layout
+    std::string map_file;                // guitar maps (the launcher's mapper writes them); empty: none
     void (*log)(const char* line) = nullptr;
   };
 

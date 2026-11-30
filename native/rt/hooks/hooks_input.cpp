@@ -24,21 +24,28 @@ using gh2rt::hooks::SinceStart;
 namespace {
 
 // GH2_INPUT_LOG: one line per change of a user's buttons: "<steady ns of the poll> <user> <packet> <buttons hex>". Costs one
-// static check when unset; when set, one fprintf per change (changes are rare next to polls).
+// static check when unset; when set, one fprintf per change (changes are rare next to polls). GH2_INPUT_LOG_AXES=1 adds the right
+// stick ("<rx> <ry>": a guitar's whammy and tilt) and a line whenever one of them moves by more than 1/16 of its range.
 struct GuestInputLog {
   FILE* file = nullptr;
+  bool axes = false;
   uint16_t last_buttons[4] = {0, 0, 0, 0};
+  int16_t last_rx[4] = {}, last_ry[4] = {};
   bool seen[4] = {false, false, false, false};
   GuestInputLog() {
     if (const char* path = getenv("GH2_INPUT_LOG")) file = fopen(path, "w");
-    if (file) fprintf(file, "# steady_clock ns of the XamInputGetState call, user, packet number, buttons (hex)\n");
+    axes = getenv("GH2_INPUT_LOG_AXES") != nullptr;
+    if (file) fprintf(file, "# steady_clock ns of the XamInputGetState call, user, packet number, buttons (hex)%s\n", axes ? ", rx, ry" : "");
   }
-  void Note(uint64_t t_ns, uint32_t user, uint32_t packet, uint16_t buttons) {
+  void Note(uint64_t t_ns, uint32_t user, uint32_t packet, uint16_t buttons, int16_t rx, int16_t ry) {
     if (!file || user >= 4) return;
-    if (seen[user] && buttons == last_buttons[user]) return;
+    const bool moved = axes && (std::abs(rx - last_rx[user]) > 4096 || std::abs(ry - last_ry[user]) > 4096);
+    if (seen[user] && buttons == last_buttons[user] && !moved) return;
     seen[user] = true;
     last_buttons[user] = buttons;
-    fprintf(file, "%llu %u %u %04x\n", static_cast<unsigned long long>(t_ns), user, packet, buttons);
+    last_rx[user] = rx, last_ry[user] = ry;
+    if (axes) fprintf(file, "%llu %u %u %04x %d %d\n", static_cast<unsigned long long>(t_ns), user, packet, buttons, rx, ry);
+    else fprintf(file, "%llu %u %u %04x\n", static_cast<unsigned long long>(t_ns), user, packet, buttons);
     fflush(file);
   }
 };
@@ -151,7 +158,7 @@ REX_EXTERN(__wrap___imp__XamInputGetState) {
     REX_STORE_U8(sp + 6, 0);
     REX_STORE_U8(sp + 7, 0);
   }
-  if (log_enabled) InputLog().Note(call_ns, user, REX_LOAD_U32(sp), REX_LOAD_U16(sp + 4));
+  if (log_enabled) InputLog().Note(call_ns, user, REX_LOAD_U32(sp), REX_LOAD_U16(sp + 4), static_cast<int16_t>(REX_LOAD_U16(sp + 12)), static_cast<int16_t>(REX_LOAD_U16(sp + 14)));
   if (InputTrace()) {
     static std::atomic<uint32_t> calls{0};
     static auto t0 = std::chrono::steady_clock::now();

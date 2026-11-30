@@ -4,6 +4,9 @@
 // New Rocker for the titles, Barlow Condensed for everything else.
 #include "launcher.h"
 
+#include "guitar_map.h"
+#include "input_core.h"
+#include "native_input.h"
 #include "native_overlay.h"
 #include "native_window.h"
 
@@ -39,6 +42,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -547,7 +551,7 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
     screen_ = install_.installed ? Screen::kHome : Screen::kSetup;
     if (const char* s = std::getenv("GH2_LAUNCHER_SCREEN")) {   // testing aid: open on a screen (home, setup, build, settings, playing)
       const std::string v = s;
-      screen_ = v == "setup" ? Screen::kSetup : v == "build" ? Screen::kTask : v == "settings" ? Screen::kSettings : v == "playing" ? Screen::kPlaying : Screen::kHome;
+      screen_ = v == "setup" ? Screen::kSetup : v == "build" ? Screen::kTask : v == "settings" ? Screen::kSettings : v == "playing" ? Screen::kPlaying : v == "mapper" ? Screen::kMapper : Screen::kHome;
       demo_ = v == "build" || v == "playing";
     }
     if (!std::getenv("GH2_NO_UPDATE_CHECK")) update_check_ = std::make_unique<Task>(Task::Kind::kCheckUpdate, std::vector<std::string>{"update"});
@@ -590,7 +594,7 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
   void Draw(ImGuiIO& io);
 
  private:
-  enum class Screen { kHome, kSetup, kTask, kSettings, kPlaying };
+  enum class Screen { kHome, kSetup, kTask, kSettings, kPlaying, kMapper };
 
   // A frame per display refresh, at most 60 per second; 10 while the window is in the background or the game runs.
   void RenderLoop() {
@@ -610,7 +614,7 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
       }
       if (quit_) break;
       renderer_->PresentOverlay();
-      const bool slow = !focused_.load() || screen_ == Screen::kPlaying;
+      const bool slow = (!focused_.load() && screen_ != Screen::kMapper) || screen_ == Screen::kPlaying;   // the mapper samples the controller once a frame: keep it fast
       next += std::chrono::microseconds(slow ? 100000 : 16667);
       const auto now = Clock::now();
       if (next < now) next = now;
@@ -655,9 +659,11 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
       }
     SDL_free(ids);
     SDL_UpdateGamepads();
+    SDL_UpdateJoysticks();
     bool b[6] = {false, false, false, false, false, false};
+    const SDL_JoystickID learning = mapper_.step >= 0 ? mapper_.id : 0;   // the guitar being mapped answers the prompts, it does not move the menu
     for (auto& [id, pad] : pads_) {
-      if (!pad) continue;
+      if (!pad || id == learning || MapFor(id)) continue;   // a mapped controller is read through its map below
       b[0] |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_SOUTH);
       b[1] |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_EAST);
       b[2] |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_UP) || SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY) < -20000;
@@ -665,6 +671,27 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
       b[4] |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT);
       b[5] |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
     }
+    // controllers with a guitar map (the mapper's): through the map, like the game will read them
+    int jcount = 0;
+    SDL_JoystickID* jids = SDL_GetJoysticks(&jcount);
+    for (int i = 0; i < jcount; ++i) {
+      const SDL_JoystickID id = jids[i];
+      if (id == learning) continue;
+      const gh2plat::GuitarMap* map = MapFor(id);
+      if (!map) continue;
+      SDL_Joystick*& js = map_pads_[id];
+      if (!js) js = SDL_OpenJoystick(id);
+      gh2plat::RawJoystick raw;
+      gh2plat::ReadRawJoystick(js, &raw);
+      const uint16_t bits = gh2plat::ApplyGuitarMap(*map, raw).buttons;
+      b[0] |= (bits & 0x1000) != 0;   // green
+      b[1] |= (bits & 0x2000) != 0;   // red
+      b[2] |= (bits & 0x0001) != 0;   // strum up
+      b[3] |= (bits & 0x0002) != 0;   // strum down
+      b[4] |= (bits & 0x0004) != 0;
+      b[5] |= (bits & 0x0008) != 0;
+    }
+    SDL_free(jids);
     io.AddKeyEvent(ImGuiKey_GamepadFaceDown, b[0]);
     io.AddKeyEvent(ImGuiKey_GamepadFaceRight, b[1]);
     io.AddKeyEvent(ImGuiKey_GamepadDpadUp, b[2]);
@@ -876,7 +903,133 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
   void DrawTask();
   void DrawSettings();
   void DrawPlaying();
+  void DrawMapper();
   void DrawTicker(ImVec2 size);
+
+  // ---- guitar mapper (Settings > Guitar mapping): learns which raw button / hat / axis is each guitar control
+  struct Mapper {
+    std::string path;                       // guitar_maps.ini
+    std::vector<gh2plat::GuitarMap> maps;   // as saved
+    bool loaded = false;
+    SDL_JoystickID id = 0;                  // the controller being edited (0: choosing one)
+    SDL_Joystick* js = nullptr;
+    gh2plat::GuitarMap draft;
+    bool automatic = false;                 // draft is the automatic map (how the game reads this controller without one)
+    bool dirty = false;
+    bool single = false;                    // learning one control (a row was chosen), not all of them
+    uint32_t learned = 0;                   // controls learned since the controller was opened (bit per MapOutput)
+    int step = -1;                          // the prompt being answered (MapOutput), -1 when not learning
+    gh2plat::RawJoystick before;            // what was held when the prompt appeared (released controls drop out of it)
+    bool capturing = false;                 // an axis moved: follow it to its far end for a moment
+    gh2plat::MapSource capture;
+    Clock::time_point capture_end;
+    Clock::time_point step_start;
+    std::string note;                       // last thing that happened
+  };
+  void MapperLoad() {
+    mapper_.path = Gh2GuitarMapPath(Prefix() + "/app");
+    mapper_.maps = gh2plat::LoadGuitarMaps(mapper_.path);
+    mapper_.loaded = true;
+    for (auto& [id, js] : map_pads_)
+      if (js) SDL_CloseJoystick(js);
+    map_pads_.clear();
+  }
+  const gh2plat::GuitarMap* MapFor(SDL_JoystickID id) {
+    if (!mapper_.loaded) MapperLoad();
+    char guid[40] = {};
+    SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof guid);
+    const char* name = SDL_GetJoystickNameForID(id);
+    return gh2plat::FindGuitarMap(mapper_.maps, guid, SDL_GetJoystickVendorForID(id), SDL_GetJoystickProductForID(id), name ? name : "");
+  }
+  void MapperClose() {
+    if (mapper_.js) SDL_CloseJoystick(mapper_.js);
+    mapper_.js = nullptr;
+    mapper_.id = 0;
+    mapper_.step = -1;
+    mapper_.capturing = false;
+    mapper_.dirty = false;
+    mapper_.single = false;
+    mapper_.learned = 0;
+    mapper_.note.clear();
+  }
+  // Opens a controller in the mapper: its saved map, else the automatic one (what the game does without a map).
+  bool MapperOpen(SDL_JoystickID id) {
+    MapperClose();
+    Mapper& m = mapper_;
+    m.js = SDL_OpenJoystick(id);
+    if (!m.js) {
+      m.note = std::string("Could not open it: ") + SDL_GetError();
+      return false;
+    }
+    m.id = id;
+    guitar_notice_done_.insert(gh2plat::AutoGuitarMap(id).guid);
+    if (const gh2plat::GuitarMap* existing = MapFor(id)) {
+      m.draft = *existing;
+      m.automatic = false;
+      m.note = "Your saved mapping. Press each control and watch its row; choose a row to learn that control again.";
+    } else {
+      m.draft = gh2plat::AutoGuitarMap(id);
+      m.automatic = true;
+      m.note = "Detected automatically: this is how the game reads it now. Press each control and watch its row; choose a row that is wrong to learn it again.";
+    }
+    return true;
+  }
+  // A guitar that is plugged in, has no saved map and has not been looked at in this session (the Home notice), or 0.
+  SDL_JoystickID UnmappedGuitar(std::string* name) {
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetJoysticks(&count);
+    SDL_JoystickID found = 0;
+    for (int i = 0; i < count && !found; ++i) {
+      const char* n = SDL_GetJoystickNameForID(ids[i]);
+      const SDL_JoystickType t = SDL_GetJoystickTypeForID(ids[i]);
+      const gh2plat::SdlKind kind = t == SDL_JOYSTICK_TYPE_GUITAR ? gh2plat::SdlKind::kGuitar : t == SDL_JOYSTICK_TYPE_GAMEPAD ? gh2plat::SdlKind::kGamepad : gh2plat::SdlKind::kUnknown;
+      const std::string nm = n ? n : "";
+      if (!gh2plat::IsGuitar(gh2plat::Classify({SDL_GetJoystickVendorForID(ids[i]), SDL_GetJoystickProductForID(ids[i]), nm, kind}))) continue;
+      if (MapFor(ids[i])) continue;
+      char guid[40] = {};
+      SDL_GUIDToString(SDL_GetJoystickGUIDForID(ids[i]), guid, sizeof guid);
+      if (guitar_notice_done_.count(guid)) continue;
+      found = ids[i];
+      *name = nm;
+    }
+    SDL_free(ids);
+    return found;
+  }
+  void MapperBeginStep(int step) {
+    mapper_.step = step;
+    mapper_.capturing = false;
+    gh2plat::ReadRawJoystick(mapper_.js, &mapper_.before);
+    mapper_.step_start = Clock::now();
+  }
+  void MapperNextStep() {
+    if (mapper_.single) {
+      mapper_.single = false;
+      mapper_.step = -1;
+      if (std::getenv("GH2_TEST_MAPPER")) MapperSave();   // testing aid
+      return;
+    }
+    if (mapper_.step + 1 < gh2plat::kMapOutputs) {
+      MapperBeginStep(mapper_.step + 1);
+      return;
+    }
+    mapper_.step = -1;
+    mapper_.note = "All controls learned. Try them below, then save.";
+    if (std::getenv("GH2_TEST_MAPPER")) MapperSave();   // testing aid: save as soon as the last control is learned
+  }
+  void MapperSave() {
+    Mapper& m = mapper_;
+    auto maps = m.maps;
+    maps.erase(std::remove_if(maps.begin(), maps.end(), [&](const gh2plat::GuitarMap& g) { return g.guid == m.draft.guid; }), maps.end());
+    maps.push_back(m.draft);
+    if (gh2plat::SaveGuitarMaps(m.path, maps)) {
+      m.dirty = false;
+      m.note = "Saved to " + m.path + ". The game uses it the next time it starts.";
+      std::fprintf(stderr, "LAUNCHER guitar map saved: %s -> %s\n", m.draft.name.c_str(), m.path.c_str());
+    } else {
+      m.note = "Could not write " + m.path;
+    }
+    MapperLoad();   // the navigation reads the new map too
+  }
 
   std::unique_ptr<rex::ui::Window> window_;
   std::unique_ptr<rex::ui::ImmediateDrawer> overlay_drawer_;
@@ -889,6 +1042,9 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
   bool tick_done_ = false;
   std::atomic<bool> quit_{false}, focused_{true};
   std::map<SDL_JoystickID, SDL_Gamepad*> pads_;
+  std::map<SDL_JoystickID, SDL_Joystick*> map_pads_;   // controllers with a guitar map, read raw for navigation
+  Mapper mapper_;
+  std::set<std::string> guitar_notice_done_;            // GUIDs of guitars opened in the mapper this session (no more Home notice)
   bool back_pressed_ = false, back_prev_ = false;
   std::atomic<Screen> screen_{Screen::kHome};
   Clock::time_point start_ = Clock::now(), play_started_{};
@@ -957,12 +1113,18 @@ void LauncherApp::Draw(ImGuiIO& io) {
     case Screen::kTask: DrawTask(); break;
     case Screen::kSettings: DrawSettings(); break;
     case Screen::kPlaying: DrawPlaying(); break;
+    case Screen::kMapper: DrawMapper(); break;
   }
   focus_first_ = false;
   ImGui::End();
   DrawTicker(size);
   const bool back_key = ImGui::IsKeyPressed(ImGuiKey_Escape, false) || back_pressed_;
   if (back_key && (screen == Screen::kSettings || (screen == Screen::kSetup && install_.installed))) screen_ = Screen::kHome;
+  if (back_key && screen == Screen::kMapper) {
+    if (mapper_.step >= 0) mapper_.step = -1, mapper_.capturing = false, mapper_.note = "Learning stopped.";
+    else if (mapper_.id) MapperClose();
+    else screen_ = Screen::kSettings;
+  }
 }
 
 void LauncherApp::DrawHome() {
@@ -993,6 +1155,16 @@ void LauncherApp::DrawHome() {
   Stats({{"Game", install_.installed ? std::string("Built") : std::string("Not built")}, {"Version", version}, {"Disc", install_.xex.empty() ? std::string("-") : install_.xex}},
         install_.installed ? 1 : 0);
   ImGui::Dummy(ImVec2(1, 4 * k_));
+  {   // a guitar was plugged in and nobody checked it yet: offer the mapper, already filled in
+    std::string guitar;
+    if (const SDL_JoystickID id = UnmappedGuitar(&guitar)) {
+      const std::string note = "Connected: " + (guitar.size() > 22 ? guitar.substr(0, 21) + "..." : guitar);
+      if (Row("Check your guitar", note.c_str(), 4)) {
+        MapperLoad();
+        if (MapperOpen(id)) screen_ = Screen::kMapper;
+      }
+    }
+  }
   if (Row("Settings", "Resolution, fullscreen, intro", 0)) {
     settings_.Load();
     screen_ = Screen::kSettings;
@@ -1222,6 +1394,214 @@ void LauncherApp::DrawSettings() {
   }
   ImGui::Dummy(ImVec2(1, 2 * k_));
   if (Button("Back", true)) screen_ = Screen::kHome;
+  ImGui::SameLine();
+  if (Button("Guitar mapping", false)) {
+    MapperLoad();
+    MapperClose();
+    screen_ = Screen::kMapper;
+  }
+  ImGui::PopStyleVar();
+}
+
+void LauncherApp::DrawMapper() {
+  using gh2plat::MapOutput;
+  using gh2plat::MapSource;
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10 * k_, 7 * k_));
+  Eyebrow("Guitar mapping");
+  if (!mapper_.loaded) MapperLoad();
+  Mapper& m = mapper_;
+
+  if (!m.id) {   // ---- which controller
+    Text(g_fonts.heading, kText, "Pick your guitar");
+    Text(g_fonts.small, kDim, "For guitars whose whammy, tilt or buttons the game does not see (a PS3 Les Paul, for one). Xbox 360 guitars work without a mapping.");
+    ImGui::Dummy(ImVec2(1, 4 * k_));
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetJoysticks(&count);
+    if (focus_first_ && count > 0) ImGui::SetKeyboardFocusHere();
+    static const char* test_device = std::getenv("GH2_TEST_MAPPER");   // testing aid: pick the controller whose name contains this and start learning
+    static bool test_started = false;
+    for (int i = 0; i < count; ++i) {
+      const char* name = SDL_GetJoystickNameForID(ids[i]);
+      ImGui::PushID(static_cast<int>(ids[i]));
+      bool picked = Row(name ? name : "Controller", MapFor(ids[i]) ? "mapped" : "not mapped", i % 5);
+      ImGui::PopID();
+      const bool test_pick = test_device && !test_started && name && std::strstr(name, test_device);
+      if (test_pick) test_started = picked = true;
+      if (picked && MapperOpen(ids[i])) {
+        if (test_pick) {
+          static const char* only = std::getenv("GH2_TEST_MAPPER_ONLY");   // testing aid: learn just this control (a file key: whammy, tilt, green, ...)
+          int first = 0;
+          if (only)
+            for (int o = 0; o < gh2plat::kMapOutputs; ++o)
+              if (std::strcmp(gh2plat::MapOutputKey(static_cast<MapOutput>(o)), only) == 0) first = o, m.single = true;
+          std::fprintf(stderr, "LAUNCHER test: learning '%s'%s%s\n", name ? name : "?", only ? " only " : "", only ? only : "");
+          MapperBeginStep(first);
+        }
+      }
+    }
+    SDL_free(ids);
+    if (count == 0) Text(g_fonts.body, kDim, "No controller found. Plug the guitar in: it shows up here.");
+    if (!m.note.empty()) Text(g_fonts.small, kAmber, "%s", m.note.c_str());
+    ImGui::Dummy(ImVec2(1, 4 * k_));
+    if (Button("Back", true)) screen_ = Screen::kSettings;
+    ImGui::PopStyleVar();
+    return;
+  }
+
+  if (!SDL_JoystickConnected(m.js)) {
+    MapperClose();
+    m.note = "The guitar was unplugged.";
+    ImGui::PopStyleVar();
+    return;
+  }
+  gh2plat::RawJoystick raw;
+  gh2plat::ReadRawJoystick(m.js, &raw);
+  Text(g_fonts.heading, kText, "%s", m.draft.name.empty() ? "Controller" : m.draft.name.c_str());
+
+  if (m.step >= 0) {   // ---- learning one control
+    const MapOutput o = static_cast<MapOutput>(m.step);
+    const bool analog = gh2plat::MapOutputIsAnalog(o);
+    m.before.buttons &= raw.buttons;   // released controls drop out of the baseline, so pressing them again counts
+    for (int h = 0; h < gh2plat::RawJoystick::kHats; ++h) m.before.hats[h] &= raw.hats[h];
+    if (o == MapOutput::kWhammy) Text(g_fonts.ui, kGold, "Push the whammy bar all the way down and hold it");
+    else if (o == MapOutput::kTilt) Text(g_fonts.ui, kGold, "Hold the guitar as you play, then raise the neck straight up and hold it");
+    else Text(g_fonts.ui, kGold, "Press: %s", gh2plat::MapOutputLabel(o));
+    if (m.single) Text(g_fonts.small, kDim, "Skip keeps it as it was; Esc stops.");
+    else Text(g_fonts.small, kDim, "Step %d of %d. Skip what your guitar does not have; Esc stops.", m.step + 1, gh2plat::kMapOutputs);
+    const bool settle = Clock::now() - m.step_start < std::chrono::milliseconds(250);   // the previous control is still moving
+    if (settle)   // axes rest where they settle (a control going back, or a joystick just opened: SDL's first values are not the device's yet)
+      for (int a = 0; a < gh2plat::RawJoystick::kAxes; ++a) m.before.axes[a] = raw.axes[a];
+    if (!m.capturing && !settle) {
+      MapSource s;
+      gh2plat::RawJoystick base = m.before;   // an axis another control already uses does not answer (the whammy going back to rest is not the tilt)
+      for (int j = 0; j < gh2plat::kMapOutputs; ++j)
+        if (j != m.step && (m.learned >> j & 1) && m.draft.out[j].kind == MapSource::kAxis && m.draft.out[j].index < gh2plat::RawJoystick::kAxes)
+          base.axes[m.draft.out[j].index] = raw.axes[m.draft.out[j].index];
+      if (gh2plat::DetectSource(base, raw, analog ? 5000 : 0, &s)) {
+        if (analog && s.kind == MapSource::kAxis) {
+          m.capturing = true;
+          m.capture = s;
+          m.capture_end = Clock::now() + std::chrono::milliseconds(1200);
+        } else {
+          int clash = -1;
+          for (int j = 0; j < gh2plat::kMapOutputs; ++j)
+            if (j != m.step && m.draft.out[j].kind == s.kind && m.draft.out[j].index == s.index && m.draft.out[j].hat_mask == s.hat_mask) clash = j;
+          std::string taken;
+          if (clash >= 0 && !(m.learned >> clash & 1)) {   // it belonged to an automatic / saved control: this one takes it, that one is left unset
+            taken = std::string(" (") + gh2plat::MapOutputLabel(static_cast<MapOutput>(clash)) + " is now unset: learn it too)";
+            m.draft.out[clash] = MapSource{};
+            clash = -1;
+          }
+          if (clash >= 0) {
+            m.note = gh2plat::DescribeSource(s) + " is already " + gh2plat::MapOutputLabel(static_cast<MapOutput>(clash)) + ": press another control, or Skip.";
+            std::fprintf(stderr, "LAUNCHER mapper: %s\n", m.note.c_str());
+            gh2plat::ReadRawJoystick(m.js, &m.before);
+          } else {
+            m.draft.out[m.step] = s;
+            m.dirty = true;
+            m.learned |= 1u << m.step;
+            m.note = std::string(gh2plat::MapOutputLabel(o)) + " = " + gh2plat::DescribeSource(s) + taken;
+            std::fprintf(stderr, "LAUNCHER mapper: %s\n", m.note.c_str());
+            MapperNextStep();
+          }
+        }
+      }
+    } else if (m.capturing) {   // follow the axis to its far end
+      const int v = raw.axes[m.capture.index];
+      if (std::abs(v - m.capture.rest) > std::abs(m.capture.full - m.capture.rest)) m.capture.full = v;
+      const float left = std::chrono::duration<float>(m.capture_end - Clock::now()).count();
+      Text(g_fonts.small, kText, "Hold it there... %.1f s", std::max(0.0f, left));
+      if (left <= 0) {
+        m.draft.out[m.step] = m.capture;
+        m.dirty = true;
+        m.learned |= 1u << m.step;
+        m.note = std::string(gh2plat::MapOutputLabel(o)) + " = " + gh2plat::DescribeSource(m.capture);
+        std::fprintf(stderr, "LAUNCHER mapper: %s\n", m.note.c_str());
+        MapperNextStep();
+      }
+    }
+    if (m.step >= 0) {
+      if (focus_first_) ImGui::SetKeyboardFocusHere();
+      if (Button("Skip", true)) {
+        m.note = std::string(gh2plat::MapOutputLabel(o)) + " skipped";
+        MapperNextStep();
+      }
+      ImGui::SameLine();
+      if (Button("Stop", false)) m.step = -1, m.capturing = false, m.note = "Learning stopped.";
+    }
+  } else {   // ---- review
+    const bool saved = gh2plat::FindGuitarMap(m.maps, m.draft.guid, 0, 0, "") != nullptr;
+    Text(g_fonts.small, m.dirty ? kGold : kSteel, "%s", m.dirty ? "Changed, not saved yet" : saved ? "Saved mapping (the game reads this guitar through it)" : "Automatic (nothing saved: the game reads it like this already)");
+    if (focus_first_) ImGui::SetKeyboardFocusHere();
+    if (Button("Learn all controls", true)) {
+      m.note.clear();
+      m.single = false;
+      MapperBeginStep(0);
+    }
+    ImGui::SameLine();
+    if (Button(m.dirty ? "Save" : "Saved", false) && m.dirty) MapperSave();
+    if (saved) {
+      ImGui::SameLine();
+      if (Button("Remove", false)) {
+        auto& maps = m.maps;
+        maps.erase(std::remove_if(maps.begin(), maps.end(), [&](const gh2plat::GuitarMap& g) { return g.guid == m.draft.guid; }), maps.end());
+        m.note = gh2plat::SaveGuitarMaps(m.path, maps) ? "Mapping removed: the game reads this controller as before." : "Could not write " + m.path;
+        MapperLoad();
+        m.dirty = false;
+      }
+    }
+    ImGui::SameLine();
+    if (Button("Back", false)) {
+      MapperClose();
+      ImGui::PopStyleVar();
+      return;
+    }
+  }
+  if (!m.note.empty()) Text(g_fonts.small, kAmber, "%s", m.note.c_str());
+
+  // ---- every control: where it comes from and what the game would see now
+  const gh2plat::PadState pad = gh2plat::ApplyGuitarMap(m.draft, raw);
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const float w = ImGui::GetContentRegionAvail().x, h = 21.0f * k_, ns = g_fonts.small->LegacySize * k_;
+  for (int i = 0; i < gh2plat::kMapOutputs; ++i) {
+    const MapOutput o = static_cast<MapOutput>(i);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::PushID(i);
+    const bool chosen = ImGui::InvisibleButton("row", ImVec2(w, h), ImGuiButtonFlags_EnableNav);   // learn this one control again
+    ImGui::PopID();
+    const bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+    if (chosen && m.step < 0) {
+      m.single = true;
+      m.note.clear();
+      MapperBeginStep(i);
+    }
+    if (i == m.step || hot) dl->AddRectFilled(p, p + ImVec2(w, h), Rgb(kRaised, i == m.step ? 0.9f : 0.6f), 4 * k_);
+    const float level = gh2plat::SourceLevel(m.draft.out[i], raw);
+    const ImVec2 dot = p + ImVec2(9 * k_, h * 0.5f);
+    const uint32_t color = i < 5 ? kFret[i] : kSilver;
+    if (gh2plat::MapOutputIsAnalog(o)) {
+      const float bw = 70 * k_;
+      const ImVec2 a = p + ImVec2(w - bw, h * 0.3f), b = p + ImVec2(w, h * 0.7f);
+      dl->AddRectFilled(a, b, Rgb(kTrough), 3 * k_);
+      const int16_t v = o == MapOutput::kWhammy ? pad.rx : pad.ry;
+      dl->AddRectFilled(a, ImVec2(a.x + bw * ((v + 32768) / 65535.0f), b.y), Rgb(kGold), 3 * k_);
+      dl->AddCircle(dot, 5 * k_, Rgb(color, 0.8f));
+    } else {
+      if (level >= 0.5f) dl->AddCircleFilled(dot, 5.5f * k_, Rgb(color));
+      else dl->AddCircle(dot, 5 * k_, Rgb(color, 0.6f));
+    }
+    dl->AddText(g_fonts.small, ns, p + ImVec2(22 * k_, (h - ns) * 0.5f), Rgb(i == m.step ? kText : kSilver), gh2plat::MapOutputLabel(o));
+    const std::string src = gh2plat::DescribeSource(m.draft.out[i]);
+    dl->AddText(g_fonts.small, ns, p + ImVec2(w * 0.45f, (h - ns) * 0.5f), Rgb(m.draft.out[i].kind == MapSource::kNone ? kSteel : (m.learned >> i & 1) ? kGold : kDim), src.c_str());
+  }
+  // what the controller reports, raw (handy when something does not show up, and for bug reports)
+  std::string raw_text = "Raw:";
+  for (int b = 0; b < raw.num_buttons; ++b)
+    if (raw.buttons >> b & 1) raw_text += " b" + std::to_string(b);
+  for (int hh = 0; hh < raw.num_hats; ++hh)
+    if (raw.hats[hh]) raw_text += " h" + std::to_string(hh) + "=" + std::to_string(raw.hats[hh]);
+  for (int a = 0; a < raw.num_axes; ++a) raw_text += " a" + std::to_string(a) + "=" + std::to_string(raw.axes[a]);
+  Text(g_fonts.small, kSteel, "%s", raw_text.c_str());
   ImGui::PopStyleVar();
 }
 
@@ -1244,6 +1624,7 @@ void LauncherApp::DrawTicker(ImVec2 size) {
     case Screen::kTask: head = "Nothing downloaded"; text = "clang 20 travels inside reGH2"; break;
     case Screen::kSettings: head = "Same settings"; text = "as the F2 menu inside the game"; break;
     case Screen::kPlaying: head = "Rock on"; text = "Close the game to come back here"; break;
+    case Screen::kMapper: head = "Guitar mapping"; text = "Esc stops learning or goes back"; break;
     default: break;
   }
   if (size.x < 760.0f) return;

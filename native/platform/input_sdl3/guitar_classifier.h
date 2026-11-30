@@ -20,7 +20,7 @@ enum class SdlKind : uint8_t { kUnknown, kGamepad, kWheel, kArcadeStick, kFlight
 
 enum class DeviceKind : uint8_t { kGamepad, kGuitar, kDrumKit, kWheel, kArcadeStick, kFlightStick, kDancePad, kArcadePad };
 
-enum class Evidence : uint8_t { kSdlType, kUsbId, kName, kDefault };
+enum class Evidence : uint8_t { kSdlType, kUsbId, kName, kDefault, kUserMap };
 
 // XINPUT_DEVSUBTYPE_*
 constexpr uint8_t kSubtypeGamepad = 0x01;

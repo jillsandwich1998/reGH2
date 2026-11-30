@@ -12,8 +12,10 @@ guitar_classifier   pure C++: SDL type -> USB id (the instruments SDL's own tabl
 snapshot_slot.h     seqlock over relaxed atomics: one writer, any number of lock-free readers; no torn read (stress test + TSAN)
 input_core          ONE thread: SDL_UpdateJoysticks() ~1 kHz, hot-plug by SDL event watch + 2 s re-scan, a slot per device (XInput conversions
                     identical to the SDK driver's: same button table, Y axes ~v, triggers >> 7), rumble requests applied on the thread
+guitar_map          pure C++: the player's guitar maps (the launcher's mapper, Settings > Guitar mapping): raw button / hat direction / axis
+                    (rest, full) -> the XInput guitar; parse/save of guitar_maps.ini, ApplyGuitarMap, DetectSource (what moved since a prompt)
 uinput_guitar       a virtual Xbox 360 guitar through /dev/uinput with the real X-plorer's ids and idle values (tests)
-selftest            gh2_input_selftest unit | list [s] | e2e [n] [hz] | inject HZ SECS LOG [DELAY] [PRODUCT]
+selftest            gh2_input_selftest unit | mapper-e2e | list [s] | e2e [n] [hz] | inject HZ SECS LOG [DELAY] [PRODUCT] | script ...
 sdl_probe           gh2_sdl_probe [--watch s]: raw SDL view of every device (type, ids, GUID, mapping, idle axes)
 ```
 In the game (`app/src/native_input.cpp`): `--input_reader=native` (default) swaps the SDK's SDL *driver* for `gh2plat::InputCore` inside the SDK's `InputSystem`,
@@ -29,6 +31,21 @@ Verified here (2026-10-24, this machine, SDK's SDL 3.4.14):
   60 polls a second. The dedicated thread removes the dependence on the UI thread; it does not make the game see presses sooner.
 - At rest the native reader reports the real axes (RX -32768, RY 32767, LY -1); the SDK driver reports 0 until an axis moves (it is event
   driven). After the first movement both report the same. This is the one visible difference to check with the physical guitar.
+- Guitar maps (2026-11-16, for a PS3 Les Paul whose whammy and tilt the game did not see): a controller with a section in `guitar_maps.ini`
+  (next to gh2.toml; `GH2_GUITAR_MAPS` overrides) is opened as a raw joystick and read through its map, whatever SDL's mapping says (log
+  `added: ... [guitar map]`, evidence "player's guitar map", sub-type 6). Output convention: frets A/B/Y/X/LB, strum d-pad up/down, whammy
+  RX and tilt RY from -32768 (rest) to 32767 (full). Without a map nothing changes. VERIFIED: `unit` (parse, apply, detect, a virtual SDL
+  guitar), `mapper-e2e` (uinput with PS3 ids 12ba:0100, whammy on ABS_Z and tilt on ABS_RZ, learned with DetectSource, read back by the core),
+  the launcher's mapper driven by `script` (`GH2_TEST_MAPPER=<name>`: 13 of 13 controls, 3 runs), and a Quick Play where the guest saw RX
+  and RY go to 32767 and back (`GH2_INPUT_LOG_AXES=1`).
+- Automatic map (2026-11-16): the mapper starts from what the core does without a map (`AutoGuitarMap`: the SDL gamepad mapping string,
+  else the raw layout; righty negated, as ReadGamepad gives ~righty), so the player only relearns what is wrong (a row = one control).
+  VERIFIED equal to the core: 2000 random states for the X-plorer's mapping and for the raw layout (`unit`), and every control of a uinput
+  clone (`automap-e2e`; only the left stick's Y differs, -1 vs 0, not a guitar control). The launcher's Home shows "Check your guitar"
+  for a plugged-in guitar without a saved map, once per session.
+- Tilt direction (FACT, the user's X-plorer learned in the mapper): neck raised = evdev ABS_RY -32768, held to play = about -6353; both
+  the core (~righty) and a learned map give the game +32767 raised. The idle RY 32767 measured earlier was a standing guitar. Its whammy
+  tops out at 23792 (a learned map scales it to full).
 - NOT tested: Xbox One / GIP and PS3-protocol instruments on real hardware (the raw-layout fallback is exercised only with an SDL virtual
   joystick of type GUITAR); Windows.
 

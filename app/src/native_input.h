@@ -5,6 +5,8 @@
 // in the config file) brings the SDK's SDL driver back.
 #pragma once
 
+#include <string>
+
 namespace rex {
 struct RuntimeConfig;
 }
@@ -12,3 +14,8 @@ struct RuntimeConfig;
 bool Gh2NativeInputSelected();
 // Call from OnPreSetup: the input system the runtime creates gets the native driver and no SDK SDL driver.
 void Gh2InstallNativeInput(rex::RuntimeConfig& config);
+// Where the guitar maps live (the launcher's mapper writes them, the native reader applies them): GH2_GUITAR_MAPS if set, else
+// guitar_maps.ini in `config_dir` (the directory of gh2.toml).
+std::string Gh2GuitarMapPath(const std::string& config_dir);
+// Call from OnConfigurePaths: the directory of the config file, for the native reader's guitar maps.
+void Gh2NativeInputConfigDir(const std::string& config_dir);

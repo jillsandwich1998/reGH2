@@ -143,6 +143,7 @@ const char* EvidenceName(Evidence evidence) {
     case Evidence::kUsbId: return "usb-id";
     case Evidence::kName: return "name";
     case Evidence::kDefault: return "default";
+    case Evidence::kUserMap: return "player's guitar map";
   }
   return "?";
 }

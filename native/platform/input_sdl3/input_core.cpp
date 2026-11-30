@@ -56,6 +56,42 @@ SdlKind ToSdlKind(SDL_JoystickType t) {
 
 }  // namespace
 
+void ReadRawJoystick(SDL_Joystick* js, RawJoystick* out) {
+  *out = RawJoystick{};
+  if (!js) return;
+  out->num_buttons = std::min(SDL_GetNumJoystickButtons(js), RawJoystick::kButtons);
+  out->num_hats = std::min(SDL_GetNumJoystickHats(js), RawJoystick::kHats);
+  out->num_axes = std::min(SDL_GetNumJoystickAxes(js), RawJoystick::kAxes);
+  for (int b = 0; b < out->num_buttons; ++b)
+    if (SDL_GetJoystickButton(js, b)) out->buttons |= 1ull << b;
+  for (int h = 0; h < out->num_hats; ++h) out->hats[h] = SDL_GetJoystickHat(js, h);
+  for (int a = 0; a < out->num_axes; ++a) out->axes[a] = SDL_GetJoystickAxis(js, a);
+}
+
+GuitarMap AutoGuitarMap(uint32_t joystick_id) {
+  const SDL_JoystickID id = static_cast<SDL_JoystickID>(joystick_id);
+  GuitarMap m;
+  bool from_sdl = false;
+  if (SDL_IsGamepad(id))
+    if (char* mapping = SDL_GetGamepadMappingForID(id)) {
+      from_sdl = MapFromSdlMapping(mapping, &m);
+      SDL_free(mapping);
+    }
+  if (!from_sdl) {
+    int hats = 1;
+    if (SDL_Joystick* js = SDL_GetJoystickFromID(id)) hats = SDL_GetNumJoystickHats(js);
+    m = MapFromRawLayout(hats);
+  }
+  char guid[40] = {};
+  SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof(guid));
+  m.guid = guid;
+  const char* name = SDL_GetJoystickNameForID(id);
+  m.name = name ? name : "";
+  m.vendor = SDL_GetJoystickVendorForID(id);
+  m.product = SDL_GetJoystickProductForID(id);
+  return m;
+}
+
 namespace detail {
 
 // What readers see: immutable once published. Entries outlive every table that lists them, tables are never freed while running
@@ -89,7 +125,8 @@ struct InputCore::Impl {
   struct Open {
     SDL_JoystickID id = 0;
     SDL_Gamepad* gamepad = nullptr;
-    SDL_Joystick* joystick = nullptr;  // owned only when `gamepad` is null (raw layout)
+    SDL_Joystick* joystick = nullptr;  // owned only when `gamepad` is null (raw layout, or mapped)
+    const GuitarMap* map = nullptr;    // into `maps`
     Entry* entry = nullptr;
     uint32_t button_mask = 0;          // gamepad buttons that exist
     PadState last;
@@ -97,6 +134,7 @@ struct InputCore::Impl {
     bool published = false;
   };
   std::vector<Open> open;
+  std::vector<GuitarMap> maps;         // loaded once in Start(); never changes while the thread runs
   std::vector<std::unique_ptr<Entry>> entries;
   std::vector<std::unique_ptr<const Table>> tables;
   uint64_t next_serial = 1;
@@ -205,7 +243,20 @@ struct InputCore::Impl {
 
       Open o;
       o.id = id;
-      if (SDL_IsGamepad(id)) {
+      if (const GuitarMap* map = FindGuitarMap(maps, info.guid, info.vendor, info.product, info.name)) {
+        // The player mapped this controller: read its raw controls through the map, whatever SDL's gamepad mapping says.
+        o.joystick = SDL_OpenJoystick(id);
+        if (!o.joystick) {
+          NoteSkipped(id, info.name + ": SDL_OpenJoystick failed: " + SDL_GetError());
+          continue;
+        }
+        o.map = map;
+        info.mapped = true;
+        if (info.cls.kind != DeviceKind::kGuitar) info.cls = {DeviceKind::kGuitar, kSubtypeGuitar, Evidence::kUserMap, "guitar map"};
+        info.has_navigation = map->out[static_cast<int>(MapOutput::kStart)].kind != MapSource::kNone;
+        info.wireless = DeviceIsWireless(o.joystick);
+        info.can_rumble = SDL_GetBooleanProperty(SDL_GetJoystickProperties(o.joystick), SDL_PROP_JOYSTICK_CAP_RUMBLE_BOOLEAN, false);
+      } else if (SDL_IsGamepad(id)) {
         o.gamepad = SDL_OpenGamepad(id);
         if (!o.gamepad) {
           NoteSkipped(id, info.name + ": SDL_OpenGamepad failed: " + SDL_GetError());
@@ -244,7 +295,7 @@ struct InputCore::Impl {
       o.entry = entry.get();
       entries.push_back(std::move(entry));
       Log("added: serial %llu '%s' %04x:%04x %s%s -> %s (%s: %s)", static_cast<unsigned long long>(info.serial), info.name.c_str(), info.vendor,
-          info.product, info.path.c_str(), info.raw_layout ? " [raw layout]" : "", KindName(info.cls.kind), EvidenceName(info.cls.evidence),
+          info.product, info.path.c_str(), info.mapped ? " [guitar map]" : info.raw_layout ? " [raw layout]" : "", KindName(info.cls.kind), EvidenceName(info.cls.evidence),
           info.cls.detail);
       opened.fetch_add(1, std::memory_order_relaxed);
       open.push_back(std::move(o));
@@ -314,8 +365,16 @@ struct InputCore::Impl {
     return p;
   }
 
+  PadState ReadMapped(const Open& o) const {
+    RawJoystick raw;
+    ReadRawJoystick(o.joystick, &raw);
+    PadState p = ApplyGuitarMap(*o.map, raw);
+    if ((p.buttons & kGuide) && !opt.guide_button) p.buttons &= ~kGuide;
+    return p;
+  }
+
   void Poll(Open& o, uint64_t now_ns) {
-    const PadState cur = o.gamepad ? ReadGamepad(o) : ReadRaw(o);
+    const PadState cur = o.map ? ReadMapped(o) : o.gamepad ? ReadGamepad(o) : ReadRaw(o);
     if (!o.published || !(cur == o.last)) {
       o.last = cur;
       ++o.changes;
@@ -406,6 +465,8 @@ bool InputCore::Start(const Options& options) {
   if (!SDL_WasInit(SDL_INIT_GAMEPAD)) return false;
   Impl& d = *impl_;
   d.opt = options;
+  d.maps = LoadGuitarMaps(options.map_file);
+  for (const GuitarMap& m : d.maps) d.Log("guitar map for '%s' (%s) in %s", m.name.c_str(), m.guid.c_str(), options.map_file.c_str());
   d.stop.store(false);
   d.hotplug.store(true);
   d.first_scan_done = false;
