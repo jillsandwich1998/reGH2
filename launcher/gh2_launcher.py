@@ -32,7 +32,7 @@ class Launcher(tk.Tk):
         self.configure(bg=BG)
         self.scale = max(1.0, self.winfo_fpixels("1i") / 96.0)   # 1.0 at 100 % display scaling (Windows: DPI aware, so this is the real scale)
         self.geometry("%dx%d" % (self.px(760), self.px(790 if hostos.IS_WIN else 680)))
-        self.minsize(self.px(640), self.px(640 if hostos.IS_WIN else 560))
+        self.minsize(self.px(720 if hostos.IS_WIN else 640), self.px(640 if hostos.IS_WIN else 560))
         if hostos.icon_path():
             try:
                 self.iconbitmap(default=hostos.icon_path())
@@ -41,6 +41,7 @@ class Launcher(tk.Tk):
         self.installer_args = installer_args
         self.source = tk.StringVar()
         self.busy = False
+        self.mapper = None   # the running guitar mapping window (Windows)
         self._style()
         self._build()
         self.refresh()
@@ -105,6 +106,9 @@ class Launcher(tk.Tk):
         ttk.Button(row2, text="Export saves...", command=self.export_saves).pack(side="left", padx=12)
         self.uninstall_btn = ttk.Button(row2, text="Uninstall...", command=self.uninstall)
         self.uninstall_btn.pack(side="left")
+        self.mapper_btn = ttk.Button(row2, text="Guitar mapping", command=self.guitar_mapping)   # (Linux: in the new launcher's Settings)
+        if hostos.IS_WIN:
+            self.mapper_btn.pack(side="left", padx=(12, 0))
         self.rebuild_btn = ttk.Button(row2, text="Update game", command=self.rebuild_installed)  # shown when this version differs
 
         self.install_panel = ttk.Frame(body, style="Panel.TFrame", padding=16)
@@ -150,6 +154,7 @@ class Launcher(tk.Tk):
             self.state_info.config(text="Installed %s from %s\nSettings are in the game: press F2." %
                                    (meta.get("installed", "?"), meta.get("game_dir", "?")))
             self.play_btn.state(["!disabled"])
+            self.mapper_btn.state(["!disabled"])
             if self.installer().game_outdated():
                 self.state_info.config(text=self.state_info.cget("text") + "\nThis version of reGH2 has changes the installed game "
                                        "does not have yet: press Update game (a few minutes, your saves are kept).")
@@ -162,6 +167,7 @@ class Launcher(tk.Tk):
             self.state_info.config(text="Choose your copy of the game below and press Install. The first install compiles "
                                         "the game on this computer (a few minutes).")
             self.play_btn.state(["disabled"])
+            self.mapper_btn.state(["disabled"])
 
     def write(self, text):
         def do():
@@ -224,6 +230,9 @@ class Launcher(tk.Tk):
         if not src:
             messagebox.showinfo("Install", "Select the folder with your Guitar Hero II first.")
             return
+        if self.mapper is not None and self.mapper.poll() is None:   # (Windows cannot replace a program that is running)
+            messagebox.showinfo("Install", "Close the Guitar mapping window first.")
+            return
         rebuild = False
         if getattr(self, "install_state", "none") == "current":
             if not messagebox.askyesno("Already installed", "This game is already installed and up to date.\n\n"
@@ -233,6 +242,7 @@ class Launcher(tk.Tk):
         self.busy = True
         self.install_btn.state(["disabled"])
         self.play_btn.state(["disabled"])
+        self.mapper_btn.state(["disabled"])   # (it is gh2.exe: while it runs the build could not replace it)
 
         want_icon = self.desktop_icon.get()
 
@@ -355,6 +365,17 @@ class Launcher(tk.Tk):
         env = inst.game_env()
         subprocess.Popen([os.path.join(app, "gh2")], env=env, cwd=app, start_new_session=True)
         self.after(1500, self.destroy)
+
+    def guitar_mapping(self):
+        """Windows: opens the guitar mapping screen (gh2.exe --guitar-mapper) in its own window; this one stays."""
+        if self.mapper is not None and self.mapper.poll() is None:
+            return   # already open
+        if not self.check_vulkan():
+            return
+        try:
+            self.mapper = self.installer().start_guitar_mapper()
+        except (InstallError, OSError) as e:
+            messagebox.showerror("Guitar mapping", str(e))
 
     def open_folder(self, folder):
         if hostos.open_path(folder):

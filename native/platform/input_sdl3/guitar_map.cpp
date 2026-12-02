@@ -136,7 +136,7 @@ std::vector<GuitarMap> ParseGuitarMaps(const std::string& text) {
 }
 
 std::string SerializeGuitarMaps(const std::vector<GuitarMap>& maps) {
-  std::string text = "# Guitar mappings made by the reGH2 launcher (Settings > Guitar mapping). One section per controller (its SDL GUID).\n";
+  std::string text = "# Guitar mappings made by the reGH2 launcher (Guitar mapping). One section per controller (its SDL GUID).\n";
   for (const GuitarMap& m : maps) {
     char ids[16];
     std::snprintf(ids, sizeof ids, "%04x:%04x", m.vendor, m.product);

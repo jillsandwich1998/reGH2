@@ -672,6 +672,10 @@ class WinInstaller(P.Installer):
     def launch(self, extra_args=()):
         return self.start_game(extra_args, wait=True)
 
+    def start_guitar_mapper(self):
+        """Opens the guitar mapping screen (the game's own program, without the game). Returns the Popen. The map is saved next to gh2.toml."""
+        return self.start_game(("--guitar-mapper",))
+
     # ---- uninstall ----------------------------------------------------------------------------------------------------
     def user_data_dir(self):
         return user_data_dir()

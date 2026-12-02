@@ -2,6 +2,7 @@
 
 #include <SDL3/SDL.h>
 #include <rex/cvar.h>
+#include <rex/input/flags.h>
 #include <rex/input/input_driver.h>
 #include <rex/input/input_system.h>
 #include <rex/runtime.h>
@@ -190,12 +191,13 @@ bool Gh2NativeInputSelected() { return REXCVAR_GET(input_reader) == "native"; }
 void Gh2InstallNativeInput(rex::RuntimeConfig& config) {
   auto base = config.input_factory;
   config.input_factory = [base](bool tool_mode) {
-    // CreateDefaultInputSystem adds the SDK's SDL driver for input_backend == "sdl" and nothing for "xinput" (Windows-only code).
+    // CreateDefaultInputSystem adds the SDK's SDL driver for input_backend == "sdl" and, on Windows, its XInput driver for "xinput" (every controller would
+    // then be there twice, as two players): any other value adds neither. Set through the storage: SetFlagByName refuses values outside "sdl" and "xinput".
     // The value is restored right after, so nothing about it can reach the config file.
-    const std::string previous = rex::cvar::GetFlagByName("input_backend");
-    rex::cvar::SetFlagByName("input_backend", "xinput");
+    const std::string previous = REXCVAR_GET(input_backend);
+    REXCVAR_SET(input_backend, "none");
     auto system = base(tool_mode);
-    rex::cvar::SetFlagByName("input_backend", previous);
+    REXCVAR_SET(input_backend, previous);
     if (!tool_mode)
       if (auto* input = static_cast<rex::input::InputSystem*>(system.get())) input->AddDriver(std::make_unique<NativeDriver>());
     return system;

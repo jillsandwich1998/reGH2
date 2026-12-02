@@ -17,6 +17,7 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/imgui_drawer.h>
 #include <rex/ui/immediate_drawer.h>
@@ -49,8 +50,17 @@
 #include <vector>
 
 REXCVAR_DEFINE_BOOL(launcher, false, "GH2", "Open the launcher (install the game, settings, updates, play) instead of starting the game");
+REXCVAR_DEFINE_BOOL(guitar_mapper, false, "GH2", "Open only the launcher's guitar mapping screen (--guitar-mapper works too) instead of starting the game");
+
+namespace {
+bool MapperOnly() {   // (cvar names have underscores: the spelling with a dash is looked for here)
+  static const bool only = REXCVAR_GET(guitar_mapper) || gh2os::CommandLine().find("--guitar-mapper") != std::string::npos;
+  return only;
+}
+}  // namespace
 
 bool Gh2LauncherRequested() {
+  if (MapperOnly()) return true;
   if (const char* e = std::getenv("GH2_LAUNCHER"); e && *e && std::strcmp(e, "0") != 0) return true;
   return REXCVAR_GET(launcher);
 }
@@ -87,7 +97,7 @@ struct Fonts {
   ImFont* big = nullptr;      // Barlow SemiBold 40 (Play, odometer at x2)
   ImFont* ui = nullptr;       // Barlow SemiBold 22
   ImFont* body = nullptr;     // Barlow Medium 19
-  ImFont* small = nullptr;    // Barlow Medium 15
+  ImFont* caption = nullptr;  // Barlow Medium 15
 } g_fonts;
 
 void SetupFonts(ImFontAtlas* atlas) {
@@ -103,7 +113,7 @@ void SetupFonts(ImFontAtlas* atlas) {
   g_fonts.big = add(kBarlowSemi, sizeof(kBarlowSemi), 40);
   g_fonts.ui = add(kBarlowSemi, sizeof(kBarlowSemi), 22);
   g_fonts.body = add(kBarlowMedium, sizeof(kBarlowMedium), 19);
-  g_fonts.small = add(kBarlowMedium, sizeof(kBarlowMedium), 15);
+  g_fonts.caption = add(kBarlowMedium, sizeof(kBarlowMedium), 15);
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------ files
@@ -115,6 +125,19 @@ std::string DataHome() {
 std::string Prefix() {   // the installer's default prefix (scripts/gh2install/pipeline.py default_prefix)
   if (const char* p = std::getenv("GH2_PREFIX"); p && *p) return p;
   return DataHome() + "/gh2-recomp";
+}
+// Where the game keeps gh2.toml and guitar_maps.ini. Windows: the folder of gh2.exe, spelled like Gh2App::OnConfigurePaths spells it, so that the
+// game finds what the mapper wrote. Linux: the launcher may run from the AppImage, so it is the installed game's folder.
+std::string GameConfigDir() {
+#ifdef _WIN32
+  return rex::filesystem::GetExecutableFolder().string();
+#else
+  return Prefix() + "/app";
+#endif
+}
+std::string DisplayPath(const std::string& path) {   // UTF-8 for the screen, in the system's own spelling
+  const std::u8string u = fs::path(path).make_preferred().u8string();
+  return std::string(u.begin(), u.end());
 }
 std::string ReadFile(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
@@ -508,7 +531,7 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
   bool OnInitialize() override {
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, std::getenv("GH2_INPUT_HIDAPI") ? "1" : "0");   // HIDAPI's libusb scan held the first frame for 1-2 minutes
     SDL_InitSubSystem(SDL_INIT_GAMEPAD);
-    window_ =rex::ui::Window::Create(app_context(), "reGH2");
+    window_ = rex::ui::Window::Create(app_context(), MapperOnly() ? "reGH2 - Guitar mapping" : "reGH2");
     if (!window_) return false;
     window_->SetDesiredLogicalSize(1280, 720);
     window_->AddListener(this);
@@ -548,13 +571,13 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
     dialog_ = std::make_unique<LauncherDialog>(imgui_.get(), this);
     install_ = ReadInstall();
     settings_.Load();
-    screen_ = install_.installed ? Screen::kHome : Screen::kSetup;
+    screen_ = MapperOnly() ? Screen::kMapper : install_.installed ? Screen::kHome : Screen::kSetup;
     if (const char* s = std::getenv("GH2_LAUNCHER_SCREEN")) {   // testing aid: open on a screen (home, setup, build, settings, playing)
       const std::string v = s;
       screen_ = v == "setup" ? Screen::kSetup : v == "build" ? Screen::kTask : v == "settings" ? Screen::kSettings : v == "playing" ? Screen::kPlaying : v == "mapper" ? Screen::kMapper : Screen::kHome;
       demo_ = v == "build" || v == "playing";
     }
-    if (!std::getenv("GH2_NO_UPDATE_CHECK")) update_check_ = std::make_unique<Task>(Task::Kind::kCheckUpdate, std::vector<std::string>{"update"});
+    if (!MapperOnly() && !std::getenv("GH2_NO_UPDATE_CHECK")) update_check_ = std::make_unique<Task>(Task::Kind::kCheckUpdate, std::vector<std::string>{"update"});
     if (const char* s = std::getenv("GH2_TEST_LAUNCHER_PLAY"); s && *s) {   // testing aid: press Play after N seconds
       const int secs = std::max(1, std::atoi(s));
       std::thread([this, secs] {
@@ -589,7 +612,9 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
   }
   void OnGotFocus(rex::ui::UISetupEvent&) override { focused_ = true; }
   void OnLostFocus(rex::ui::UISetupEvent&) override { focused_ = false; }
-  void OnFileDrop(rex::ui::FileDropEvent& e) override { SetSource(e.filename().string()); }
+  void OnFileDrop(rex::ui::FileDropEvent& e) override {
+    if (!MapperOnly()) SetSource(e.filename().string());
+  }
 
   void Draw(ImGuiIO& io);
 
@@ -776,7 +801,7 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
     ImGui::PopFont();
   }
   void Eyebrow(const char* text) {
-    ImGui::PushFont(g_fonts.small, g_fonts.small->LegacySize * k_);
+    ImGui::PushFont(g_fonts.caption, g_fonts.caption->LegacySize * k_);
     ImGui::PushStyleColor(ImGuiCol_Text, Rgb4(kAmber));
     std::string up;
     for (const char* p = text; *p; ++p) up += char(std::toupper(static_cast<unsigned char>(*p)));
@@ -811,10 +836,10 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
     dl->AddRectFilled(p + ImVec2(0, h * 0.62f), p + ImVec2(w, h), Rgb(0x000000, 0.18f), r, ImDrawFlags_RoundCornersBottom);
     const float fs = g_fonts.big->LegacySize * k_;
     dl->AddText(g_fonts.big, fs, p + ImVec2(22 * k_, (h - fs) * 0.5f), Rgb(kText), label);
-    const float ns = g_fonts.small->LegacySize * k_;
-    const float n1 = g_fonts.small->CalcTextSizeA(ns, FLT_MAX, 0, note1).x, n2 = g_fonts.small->CalcTextSizeA(ns, FLT_MAX, 0, note2).x;
-    dl->AddText(g_fonts.small, ns, p + ImVec2(w - 20 * k_ - n1, h * 0.5f - ns - 1), Rgb(kText, 0.85f), note1);
-    dl->AddText(g_fonts.small, ns, p + ImVec2(w - 20 * k_ - n2, h * 0.5f + 1), Rgb(kText, 0.85f), note2);
+    const float ns = g_fonts.caption->LegacySize * k_;
+    const float n1 = g_fonts.caption->CalcTextSizeA(ns, FLT_MAX, 0, note1).x, n2 = g_fonts.caption->CalcTextSizeA(ns, FLT_MAX, 0, note2).x;
+    dl->AddText(g_fonts.caption, ns, p + ImVec2(w - 20 * k_ - n1, h * 0.5f - ns - 1), Rgb(kText, 0.85f), note1);
+    dl->AddText(g_fonts.caption, ns, p + ImVec2(w - 20 * k_ - n2, h * 0.5f + 1), Rgb(kText, 0.85f), note2);
     return pressed && enabled;
   }
   // A row of the home screen: a fret gem, a label, a note at the right.
@@ -832,10 +857,10 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
     Glow(dl, gem, ImVec2(14, 14) * k_, Rgb(kFret[fret], hot ? 0.6f : 0.3f));
     dl->AddCircleFilled(gem, 6.5f * k_, Rgb(kFret[fret]));
     dl->AddCircleFilled(gem + ImVec2(0, -1.5f) * k_, 2.5f * k_, Rgb(kText, 0.8f));
-    const float fs = g_fonts.ui->LegacySize * k_, ns = g_fonts.small->LegacySize * k_;
+    const float fs = g_fonts.ui->LegacySize * k_, ns = g_fonts.caption->LegacySize * k_;
     dl->AddText(g_fonts.ui, fs, p + ImVec2(28 * k_, (h - fs) * 0.5f), Rgb(hot ? kText : kSilver), label);
-    const float nw = g_fonts.small->CalcTextSizeA(ns, FLT_MAX, 0, note).x;
-    dl->AddText(g_fonts.small, ns, p + ImVec2(w - nw - 6 * k_, (h - ns) * 0.5f), Rgb(kSteel), note);
+    const float nw = g_fonts.caption->CalcTextSizeA(ns, FLT_MAX, 0, note).x;
+    dl->AddText(g_fonts.caption, ns, p + ImVec2(w - nw - 6 * k_, (h - ns) * 0.5f), Rgb(kSteel), note);
     return pressed;
   }
   void Stats(const std::vector<std::pair<const char*, std::string>>& cells, int ok_cell = 0) {
@@ -848,10 +873,10 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
       const ImVec2 a = p + ImVec2(i * (cw + 1), 0);
       dl->AddRectFilled(a + ImVec2(i == 0 ? 0 : 0, 0), a + ImVec2(cw, h), Rgb(kPanel, 0.96f),
                         8.0f * k_, i == 0 ? ImDrawFlags_RoundCornersLeft : i + 1 == cells.size() ? ImDrawFlags_RoundCornersRight : ImDrawFlags_RoundCornersNone);
-      const float ks = g_fonts.small->LegacySize * k_ * 0.85f, vs = g_fonts.ui->LegacySize * k_;
+      const float ks = g_fonts.caption->LegacySize * k_ * 0.85f, vs = g_fonts.ui->LegacySize * k_;
       std::string key;
       for (const char* c = cells[i].first; *c; ++c) key += char(std::toupper(static_cast<unsigned char>(*c)));
-      dl->AddText(g_fonts.small, ks, a + ImVec2(12 * k_, 9 * k_), Rgb(kSteel), key.c_str());
+      dl->AddText(g_fonts.caption, ks, a + ImVec2(12 * k_, 9 * k_), Rgb(kSteel), key.c_str());
       dl->AddText(g_fonts.ui, vs, a + ImVec2(12 * k_, 27 * k_), Rgb(int(i) == ok_cell - 1 ? kFret[0] : kText), cells[i].second.c_str());
     }
     ImGui::Dummy(ImVec2(w, h));
@@ -892,7 +917,7 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
     Text(g_fonts.ui, kText, "%s", label);
     if (hint && *hint) {
       ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 10 * k_);
-      Text(g_fonts.small, kSteel, "%s", hint);
+      Text(g_fonts.caption, kSteel, "%s", hint);
     }
     ImGui::EndGroup();
   }
@@ -927,7 +952,7 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
     std::string note;                       // last thing that happened
   };
   void MapperLoad() {
-    mapper_.path = Gh2GuitarMapPath(Prefix() + "/app");
+    mapper_.path = Gh2GuitarMapPath(GameConfigDir());
     mapper_.maps = gh2plat::LoadGuitarMaps(mapper_.path);
     mapper_.loaded = true;
     for (auto& [id, js] : map_pads_)
@@ -940,6 +965,14 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
     SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof guid);
     const char* name = SDL_GetJoystickNameForID(id);
     return gh2plat::FindGuitarMap(mapper_.maps, guid, SDL_GetJoystickVendorForID(id), SDL_GetJoystickProductForID(id), name ? name : "");
+  }
+  void MapperLeave() {   // the mapper's list of controllers was left: back to Settings, or the end when the mapper is all there is
+    if (MapperOnly()) {
+      quit_ = true;
+      app_context().QuitFromUIThread();
+    } else {
+      screen_ = Screen::kSettings;
+    }
   }
   void MapperClose() {
     if (mapper_.js) SDL_CloseJoystick(mapper_.js);
@@ -1023,10 +1056,10 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
     maps.push_back(m.draft);
     if (gh2plat::SaveGuitarMaps(m.path, maps)) {
       m.dirty = false;
-      m.note = "Saved to " + m.path + ". The game uses it the next time it starts.";
+      m.note = "Saved to " + DisplayPath(m.path) + ". The game uses it the next time it starts.";
       std::fprintf(stderr, "LAUNCHER guitar map saved: %s -> %s\n", m.draft.name.c_str(), m.path.c_str());
     } else {
-      m.note = "Could not write " + m.path;
+      m.note = "Could not write " + DisplayPath(m.path);
     }
     MapperLoad();   // the navigation reads the new map too
   }
@@ -1123,7 +1156,7 @@ void LauncherApp::Draw(ImGuiIO& io) {
   if (back_key && screen == Screen::kMapper) {
     if (mapper_.step >= 0) mapper_.step = -1, mapper_.capturing = false, mapper_.note = "Learning stopped.";
     else if (mapper_.id) MapperClose();
-    else screen_ = Screen::kSettings;
+    else MapperLeave();
   }
 }
 
@@ -1180,7 +1213,7 @@ void LauncherApp::DrawHome() {
   }
   if (!side_message_.empty()) {
     ImGui::Dummy(ImVec2(1, 4 * k_));
-    Text(g_fonts.small, kDim, "%s", side_message_.c_str());
+    Text(g_fonts.caption, kDim, "%s", side_message_.c_str());
   }
 }
 
@@ -1224,7 +1257,7 @@ void LauncherApp::DrawSetup() {
     ImGui::BeginGroup();
     Text(g_fonts.ui, s.state == 0 ? kSteel : kText, "%s", s.title);
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 10 * k_);
-    Text(g_fonts.small, kDim, "%s", s.text.c_str());
+    Text(g_fonts.caption, kDim, "%s", s.text.c_str());
     ImGui::EndGroup();
     ImGui::SetCursorScreenPos(ImVec2(p.x, std::max(ImGui::GetItemRectMax().y + 10 * k_, p.y + 66 * k_)));
   }
@@ -1236,7 +1269,7 @@ void LauncherApp::DrawSetup() {
     ImGui::SameLine();
     if (Button("Build now", true)) StartTask(Task::Kind::kInstall, {"install", src});
   }
-  if (!pick_error_.empty()) Text(g_fonts.small, kAmber, "%s", pick_error_.c_str());
+  if (!pick_error_.empty()) Text(g_fonts.caption, kAmber, "%s", pick_error_.c_str());
   if (install_.installed) {
     ImGui::Dummy(ImVec2(1, 4 * k_));
     if (Button("Back", false)) screen_ = Screen::kHome;
@@ -1295,7 +1328,7 @@ void LauncherApp::DrawTask() {
   }
   char line[96];
   std::snprintf(line, sizeof line, "%d:%02d", int(elapsed) / 60, int(elapsed) % 60);
-  Text(g_fonts.small, kSteel, "Elapsed %s", line);
+  Text(g_fonts.caption, kSteel, "Elapsed %s", line);
   // the last lines of the log
   {
     std::vector<std::string> tail = demo ? std::vector<std::string>{"$ rexglue codegen gh2_manifest.toml", "spin hints patched in 104 files",
@@ -1307,7 +1340,7 @@ void LauncherApp::DrawTask() {
     ImGui::BeginChild("##log", ImVec2(0, 104 * k_), ImGuiChildFlags_AlwaysUseWindowPadding);
     for (const std::string& l : tail) {
       std::string s = l.size() > 70 ? l.substr(0, 67) + "..." : l;
-      Text(g_fonts.small, kDim, "%s", s.c_str());
+      Text(g_fonts.caption, kDim, "%s", s.c_str());
       ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 12 * k_);
     }
     ImGui::EndChild();
@@ -1333,7 +1366,7 @@ void LauncherApp::DrawSettings() {
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10 * k_, 7 * k_));
   Eyebrow("Settings");
   Text(g_fonts.heading, kText, "How the game runs");
-  Text(g_fonts.small, kDim, "The same settings as the in-game menu (F2). They apply the next time the game starts.");
+  Text(g_fonts.caption, kDim, "The same settings as the in-game menu (F2). They apply the next time the game starts.");
   ImGui::Dummy(ImVec2(1, 6 * k_));
   const float right = ImGui::GetContentRegionAvail().x;
   auto row = [&](const char* label, const char* hint) {
@@ -1413,7 +1446,7 @@ void LauncherApp::DrawMapper() {
 
   if (!m.id) {   // ---- which controller
     Text(g_fonts.heading, kText, "Pick your guitar");
-    Text(g_fonts.small, kDim, "For guitars whose whammy, tilt or buttons the game does not see (a PS3 Les Paul, for one). Xbox 360 guitars work without a mapping.");
+    Text(g_fonts.caption, kDim, "For guitars whose whammy, tilt or buttons the game does not see (a PS3 Les Paul, for one). Xbox 360 guitars work without a mapping.");
     ImGui::Dummy(ImVec2(1, 4 * k_));
     int count = 0;
     SDL_JoystickID* ids = SDL_GetJoysticks(&count);
@@ -1441,9 +1474,9 @@ void LauncherApp::DrawMapper() {
     }
     SDL_free(ids);
     if (count == 0) Text(g_fonts.body, kDim, "No controller found. Plug the guitar in: it shows up here.");
-    if (!m.note.empty()) Text(g_fonts.small, kAmber, "%s", m.note.c_str());
+    if (!m.note.empty()) Text(g_fonts.caption, kAmber, "%s", m.note.c_str());
     ImGui::Dummy(ImVec2(1, 4 * k_));
-    if (Button("Back", true)) screen_ = Screen::kSettings;
+    if (Button(MapperOnly() ? "Close" : "Back", true)) MapperLeave();
     ImGui::PopStyleVar();
     return;
   }
@@ -1466,8 +1499,8 @@ void LauncherApp::DrawMapper() {
     if (o == MapOutput::kWhammy) Text(g_fonts.ui, kGold, "Push the whammy bar all the way down and hold it");
     else if (o == MapOutput::kTilt) Text(g_fonts.ui, kGold, "Hold the guitar as you play, then raise the neck straight up and hold it");
     else Text(g_fonts.ui, kGold, "Press: %s", gh2plat::MapOutputLabel(o));
-    if (m.single) Text(g_fonts.small, kDim, "Skip keeps it as it was; Esc stops.");
-    else Text(g_fonts.small, kDim, "Step %d of %d. Skip what your guitar does not have; Esc stops.", m.step + 1, gh2plat::kMapOutputs);
+    if (m.single) Text(g_fonts.caption, kDim, "Skip keeps it as it was; Esc stops.");
+    else Text(g_fonts.caption, kDim, "Step %d of %d. Skip what your guitar does not have; Esc stops.", m.step + 1, gh2plat::kMapOutputs);
     const bool settle = Clock::now() - m.step_start < std::chrono::milliseconds(250);   // the previous control is still moving
     if (settle)   // axes rest where they settle (a control going back, or a joystick just opened: SDL's first values are not the device's yet)
       for (int a = 0; a < gh2plat::RawJoystick::kAxes; ++a) m.before.axes[a] = raw.axes[a];
@@ -1510,7 +1543,7 @@ void LauncherApp::DrawMapper() {
       const int v = raw.axes[m.capture.index];
       if (std::abs(v - m.capture.rest) > std::abs(m.capture.full - m.capture.rest)) m.capture.full = v;
       const float left = std::chrono::duration<float>(m.capture_end - Clock::now()).count();
-      Text(g_fonts.small, kText, "Hold it there... %.1f s", std::max(0.0f, left));
+      Text(g_fonts.caption, kText, "Hold it there... %.1f s", std::max(0.0f, left));
       if (left <= 0) {
         m.draft.out[m.step] = m.capture;
         m.dirty = true;
@@ -1531,7 +1564,7 @@ void LauncherApp::DrawMapper() {
     }
   } else {   // ---- review
     const bool saved = gh2plat::FindGuitarMap(m.maps, m.draft.guid, 0, 0, "") != nullptr;
-    Text(g_fonts.small, m.dirty ? kGold : kSteel, "%s", m.dirty ? "Changed, not saved yet" : saved ? "Saved mapping (the game reads this guitar through it)" : "Automatic (nothing saved: the game reads it like this already)");
+    Text(g_fonts.caption, m.dirty ? kGold : kSteel, "%s", m.dirty ? "Changed, not saved yet" : saved ? "Saved mapping (the game reads this guitar through it)" : "Automatic (nothing saved: the game reads it like this already)");
     if (focus_first_) ImGui::SetKeyboardFocusHere();
     if (Button("Learn all controls", true)) {
       m.note.clear();
@@ -1545,7 +1578,7 @@ void LauncherApp::DrawMapper() {
       if (Button("Remove", false)) {
         auto& maps = m.maps;
         maps.erase(std::remove_if(maps.begin(), maps.end(), [&](const gh2plat::GuitarMap& g) { return g.guid == m.draft.guid; }), maps.end());
-        m.note = gh2plat::SaveGuitarMaps(m.path, maps) ? "Mapping removed: the game reads this controller as before." : "Could not write " + m.path;
+        m.note = gh2plat::SaveGuitarMaps(m.path, maps) ? "Mapping removed: the game reads this controller as before." : "Could not write " + DisplayPath(m.path);
         MapperLoad();
         m.dirty = false;
       }
@@ -1557,12 +1590,12 @@ void LauncherApp::DrawMapper() {
       return;
     }
   }
-  if (!m.note.empty()) Text(g_fonts.small, kAmber, "%s", m.note.c_str());
+  if (!m.note.empty()) Text(g_fonts.caption, kAmber, "%s", m.note.c_str());
 
   // ---- every control: where it comes from and what the game would see now
   const gh2plat::PadState pad = gh2plat::ApplyGuitarMap(m.draft, raw);
   ImDrawList* dl = ImGui::GetWindowDrawList();
-  const float w = ImGui::GetContentRegionAvail().x, h = 21.0f * k_, ns = g_fonts.small->LegacySize * k_;
+  const float w = ImGui::GetContentRegionAvail().x, h = 21.0f * k_, ns = g_fonts.caption->LegacySize * k_;
   for (int i = 0; i < gh2plat::kMapOutputs; ++i) {
     const MapOutput o = static_cast<MapOutput>(i);
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1590,9 +1623,9 @@ void LauncherApp::DrawMapper() {
       if (level >= 0.5f) dl->AddCircleFilled(dot, 5.5f * k_, Rgb(color));
       else dl->AddCircle(dot, 5 * k_, Rgb(color, 0.6f));
     }
-    dl->AddText(g_fonts.small, ns, p + ImVec2(22 * k_, (h - ns) * 0.5f), Rgb(i == m.step ? kText : kSilver), gh2plat::MapOutputLabel(o));
+    dl->AddText(g_fonts.caption, ns, p + ImVec2(22 * k_, (h - ns) * 0.5f), Rgb(i == m.step ? kText : kSilver), gh2plat::MapOutputLabel(o));
     const std::string src = gh2plat::DescribeSource(m.draft.out[i]);
-    dl->AddText(g_fonts.small, ns, p + ImVec2(w * 0.45f, (h - ns) * 0.5f), Rgb(m.draft.out[i].kind == MapSource::kNone ? kSteel : (m.learned >> i & 1) ? kGold : kDim), src.c_str());
+    dl->AddText(g_fonts.caption, ns, p + ImVec2(w * 0.45f, (h - ns) * 0.5f), Rgb(m.draft.out[i].kind == MapSource::kNone ? kSteel : (m.learned >> i & 1) ? kGold : kDim), src.c_str());
   }
   // what the controller reports, raw (handy when something does not show up, and for bug reports)
   std::string raw_text = "Raw:";
@@ -1601,7 +1634,7 @@ void LauncherApp::DrawMapper() {
   for (int hh = 0; hh < raw.num_hats; ++hh)
     if (raw.hats[hh]) raw_text += " h" + std::to_string(hh) + "=" + std::to_string(raw.hats[hh]);
   for (int a = 0; a < raw.num_axes; ++a) raw_text += " a" + std::to_string(a) + "=" + std::to_string(raw.axes[a]);
-  Text(g_fonts.small, kSteel, "%s", raw_text.c_str());
+  Text(g_fonts.caption, kSteel, "%s", raw_text.c_str());
   ImGui::PopStyleVar();
 }
 
@@ -1628,21 +1661,21 @@ void LauncherApp::DrawTicker(ImVec2 size) {
     default: break;
   }
   if (size.x < 760.0f) return;
-  const float fs = g_fonts.small->LegacySize * k_;
+  const float fs = g_fonts.caption->LegacySize * k_;
   const std::string upper_head = [&] {
     std::string s;
     for (const char* c = head; *c; ++c) s += char(std::toupper(static_cast<unsigned char>(*c)));
     return s;
   }();
   const std::string body = "  ·  " + std::string(text);
-  const float w = g_fonts.small->CalcTextSizeA(fs, FLT_MAX, 0, upper_head.c_str()).x + g_fonts.small->CalcTextSizeA(fs, FLT_MAX, 0, body.c_str()).x + 26 * k_;
+  const float w = g_fonts.caption->CalcTextSizeA(fs, FLT_MAX, 0, upper_head.c_str()).x + g_fonts.caption->CalcTextSizeA(fs, FLT_MAX, 0, body.c_str()).x + 26 * k_;
   const ImVec2 b(size.x - 20 * k_, size.y - 18 * k_), a(b.x - w, b.y - fs - 16 * k_);
   ImDrawList* dl = ImGui::GetForegroundDrawList();
   dl->AddRectFilled(a, b, Rgb(kStage, 0.78f), 6 * k_);
   dl->AddRect(a, b, Rgb(kText, 0.12f), 6 * k_);
-  const float hw = g_fonts.small->CalcTextSizeA(fs, FLT_MAX, 0, upper_head.c_str()).x;
-  dl->AddText(g_fonts.small, fs, a + ImVec2(13 * k_, 8 * k_), Rgb(kGold), upper_head.c_str());
-  dl->AddText(g_fonts.small, fs, a + ImVec2(13 * k_ + hw, 8 * k_), Rgb(kSilver), body.c_str());
+  const float hw = g_fonts.caption->CalcTextSizeA(fs, FLT_MAX, 0, upper_head.c_str()).x;
+  dl->AddText(g_fonts.caption, fs, a + ImVec2(13 * k_, 8 * k_), Rgb(kGold), upper_head.c_str());
+  dl->AddText(g_fonts.caption, fs, a + ImVec2(13 * k_ + hw, 8 * k_), Rgb(kSilver), body.c_str());
 }
 
 }  // namespace

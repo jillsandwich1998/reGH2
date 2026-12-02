@@ -12,7 +12,7 @@ guitar_classifier   pure C++: SDL type -> USB id (the instruments SDL's own tabl
 snapshot_slot.h     seqlock over relaxed atomics: one writer, any number of lock-free readers; no torn read (stress test + TSAN)
 input_core          ONE thread: SDL_UpdateJoysticks() ~1 kHz, hot-plug by SDL event watch + 2 s re-scan, a slot per device (XInput conversions
                     identical to the SDK driver's: same button table, Y axes ~v, triggers >> 7), rumble requests applied on the thread
-guitar_map          pure C++: the player's guitar maps (the launcher's mapper, Settings > Guitar mapping): raw button / hat direction / axis
+guitar_map          pure C++: the player's guitar maps (the launcher's mapper; Windows: gh2.exe --guitar-mapper): raw button / hat direction / axis
                     (rest, full) -> the XInput guitar; parse/save of guitar_maps.ini, ApplyGuitarMap, DetectSource (what moved since a prompt)
 uinput_guitar       a virtual Xbox 360 guitar through /dev/uinput with the real X-plorer's ids and idle values (tests)
 selftest            gh2_input_selftest unit | mapper-e2e | list [s] | e2e [n] [hz] | inject HZ SECS LOG [DELAY] [PRODUCT] | script ...

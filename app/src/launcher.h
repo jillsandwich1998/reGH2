@@ -12,6 +12,7 @@ class WindowedApp;
 class WindowedAppContext;
 }  // namespace rex::ui
 
-// True when the player asked for the launcher (--launcher, or GH2_LAUNCHER=1).
+// True when the player asked for the launcher (--launcher, or GH2_LAUNCHER=1), or only for its guitar mapping screen (--guitar-mapper: what the
+// Windows launcher's "Guitar mapping" button starts; the window closes when the player leaves the screen).
 bool Gh2LauncherRequested();
 std::unique_ptr<rex::ui::WindowedApp> Gh2CreateLauncherApp(rex::ui::WindowedAppContext& context);
