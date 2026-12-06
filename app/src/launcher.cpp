@@ -945,8 +945,8 @@ class LauncherApp final : public rex::ui::WindowedApp, public rex::ui::WindowLis
     uint32_t learned = 0;                   // controls learned since the controller was opened (bit per MapOutput)
     int step = -1;                          // the prompt being answered (MapOutput), -1 when not learning
     gh2plat::RawJoystick before;            // what was held when the prompt appeared (released controls drop out of it)
-    bool capturing = false;                 // an axis moved: follow it to its far end for a moment
-    gh2plat::MapSource capture;
+    bool capturing = false;                 // an axis moved: follow them all until the player holds still
+    gh2plat::AxisCapture capture;
     Clock::time_point capture_end;
     Clock::time_point step_start;
     std::string note;                       // last thing that happened
@@ -1494,26 +1494,35 @@ void LauncherApp::DrawMapper() {
   if (m.step >= 0) {   // ---- learning one control
     const MapOutput o = static_cast<MapOutput>(m.step);
     const bool analog = gh2plat::MapOutputIsAnalog(o);
+    // the previous control is still moving; for the tilt, time to take the guitar as one plays (what it reads then is its rest)
+    static const bool test_mapper = std::getenv("GH2_TEST_MAPPER") != nullptr;
+    const auto settle_time = std::chrono::milliseconds(o == MapOutput::kTilt && !test_mapper ? 4000 : 250);
+    const bool settle = Clock::now() - m.step_start < settle_time;
     m.before.buttons &= raw.buttons;   // released controls drop out of the baseline, so pressing them again counts
     for (int h = 0; h < gh2plat::RawJoystick::kHats; ++h) m.before.hats[h] &= raw.hats[h];
     if (o == MapOutput::kWhammy) Text(g_fonts.ui, kGold, "Push the whammy bar all the way down and hold it");
-    else if (o == MapOutput::kTilt) Text(g_fonts.ui, kGold, "Hold the guitar as you play, then raise the neck straight up and hold it");
+    else if (o == MapOutput::kTilt) Text(g_fonts.ui, kGold, settle ? "Hold the guitar as you play and keep it still" : "Now raise the neck straight up and hold it");
     else Text(g_fonts.ui, kGold, "Press: %s", gh2plat::MapOutputLabel(o));
     if (m.single) Text(g_fonts.caption, kDim, "Skip keeps it as it was; Esc stops.");
     else Text(g_fonts.caption, kDim, "Step %d of %d. Skip what your guitar does not have; Esc stops.", m.step + 1, gh2plat::kMapOutputs);
-    const bool settle = Clock::now() - m.step_start < std::chrono::milliseconds(250);   // the previous control is still moving
+    if (settle && o == MapOutput::kTilt && !test_mapper)
+      Text(g_fonts.caption, kText, "%.1f s", std::chrono::duration<float>(settle_time - (Clock::now() - m.step_start)).count());
     if (settle)   // axes rest where they settle (a control going back, or a joystick just opened: SDL's first values are not the device's yet)
       for (int a = 0; a < gh2plat::RawJoystick::kAxes; ++a) m.before.axes[a] = raw.axes[a];
     if (!m.capturing && !settle) {
       MapSource s;
       gh2plat::RawJoystick base = m.before;   // an axis another control already uses does not answer (the whammy going back to rest is not the tilt)
+      uint32_t used = 0;
       for (int j = 0; j < gh2plat::kMapOutputs; ++j)
-        if (j != m.step && (m.learned >> j & 1) && m.draft.out[j].kind == MapSource::kAxis && m.draft.out[j].index < gh2plat::RawJoystick::kAxes)
+        if (j != m.step && (m.learned >> j & 1) && m.draft.out[j].kind == MapSource::kAxis && m.draft.out[j].index < gh2plat::RawJoystick::kAxes) {
           base.axes[m.draft.out[j].index] = raw.axes[m.draft.out[j].index];
+          used |= 1u << m.draft.out[j].index;
+        }
       if (gh2plat::DetectSource(base, raw, analog ? 5000 : 0, &s)) {
         if (analog && s.kind == MapSource::kAxis) {
           m.capturing = true;
-          m.capture = s;
+          m.capture.Start(base, o == MapOutput::kTilt ? gh2plat::AxisCapture::kHeld : gh2plat::AxisCapture::kPeak, used);
+          m.capture.Update(raw);
           m.capture_end = Clock::now() + std::chrono::milliseconds(1200);
         } else {
           int clash = -1;
@@ -1539,16 +1548,19 @@ void LauncherApp::DrawMapper() {
           }
         }
       }
-    } else if (m.capturing) {   // follow the axis to its far end
-      const int v = raw.axes[m.capture.index];
-      if (std::abs(v - m.capture.rest) > std::abs(m.capture.full - m.capture.rest)) m.capture.full = v;
+    } else if (m.capturing) {   // follow the axes until the player holds still
+      if (m.capture.Update(raw)) m.capture_end = Clock::now() + std::chrono::milliseconds(1200);
       const float left = std::chrono::duration<float>(m.capture_end - Clock::now()).count();
       Text(g_fonts.caption, kText, "Hold it there... %.1f s", std::max(0.0f, left));
-      if (left <= 0) {
-        m.draft.out[m.step] = m.capture;
+      MapSource found;
+      if (left <= 0 && !m.capture.Result(5000, &found)) {   // it went back to where it was: wait for it again
+        m.capturing = false;
+      } else if (left <= 0) {
+        m.capturing = false;
+        m.draft.out[m.step] = found;
         m.dirty = true;
         m.learned |= 1u << m.step;
-        m.note = std::string(gh2plat::MapOutputLabel(o)) + " = " + gh2plat::DescribeSource(m.capture);
+        m.note = std::string(gh2plat::MapOutputLabel(o)) + " = " + gh2plat::DescribeSource(found);
         std::fprintf(stderr, "LAUNCHER mapper: %s\n", m.note.c_str());
         MapperNextStep();
       }

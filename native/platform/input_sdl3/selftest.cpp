@@ -522,6 +522,37 @@ void TestGuitarMap() {
   Check(!DetectSource(before, now, 0, &s), "detect: axes are ignored by the fret prompts (threshold 0)");
   Check(DetectSource(before, now, 5000, &s) && s == MapSource{MapSource::kAxis, 5, 0, 0, -12000}, "detect: the axis that moved, rest = before, full = now");
 
+  // following the axes: an X-plorer through XInput on Windows (values measured on the real guitar): a4 is the tilt, the trigger axes a2 and a5 move too
+  {
+    auto plorer = [](int a2, int a3, int a4, int a5) {
+      RawJoystick r;
+      r.num_buttons = 11, r.num_hats = 1, r.num_axes = 6;
+      r.axes[2] = int16_t(a2), r.axes[3] = int16_t(a3), r.axes[4] = int16_t(a4), r.axes[5] = int16_t(a5);
+      return r;
+    };
+    const RawJoystick play = plorer(-11694, -32768, -8192, -9381), swing = plorer(-14000, -32768, -9000, -26000), raised = plorer(-5783, -32768, -32768, 128);
+    AxisCapture c;
+    c.Start(play, AxisCapture::kHeld, 0);
+    Check(c.Update(swing) && c.leader() == 5, "follow: the trigger axis swings first");
+    Check(c.Update(raised) && c.leader() == 4, "follow: the tilt takes over, and the wait starts again");
+    Check(!c.Update(raised), "follow: held still");
+    MapSource f;
+    Check(c.Result(5000, &f) && f == MapSource{MapSource::kAxis, 4, 0, -8192, -32768}, "follow: the tilt is a4, full where the neck is held");
+    GuitarMap t;
+    t.out[static_cast<int>(MapOutput::kTilt)] = f;
+    Check(ApplyGuitarMap(t, play).ry == -32768 && ApplyGuitarMap(t, raised).ry == 32767, "follow: raised is full for the game, held to play is rest");
+    c.Update(play);
+    Check(!c.Result(5000, &f), "follow: back where it started is not an answer");
+    const RawJoystick rest = plorer(-11694, -32768, -8192, -9381), bar = plorer(-11694, 24418, -9500, -9381);
+    c.Start(rest, AxisCapture::kPeak, 0);
+    c.Update(bar);
+    c.Update(rest);
+    Check(c.Result(5000, &f) && f == MapSource{MapSource::kAxis, 3, 0, -32768, 24418}, "follow: the whammy keeps its farthest point after it is let go");
+    c.Start(rest, AxisCapture::kPeak, 1u << 3);
+    c.Update(bar);
+    Check(!c.Result(5000, &f), "follow: an axis another control uses does not count");
+  }
+
   // lookup
   std::vector<GuitarMap> two = maps;
   two.push_back(m);

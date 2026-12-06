@@ -233,6 +233,42 @@ bool DetectSource(const RawJoystick& before, const RawJoystick& now, int axis_th
   return true;
 }
 
+void AxisCapture::Start(const RawJoystick& base, Mode mode, uint32_t excluded_axes) {
+  base_ = now_ = base;
+  for (int a = 0; a < RawJoystick::kAxes; ++a) peak_[a] = base.axes[a];
+  mode_ = mode;
+  excluded_ = excluded_axes;
+  leader_ = -1;
+  anchor_ = 0;
+}
+
+int AxisCapture::Distance(int axis) const {
+  return std::abs((mode_ == kPeak ? peak_[axis] : int32_t(now_.axes[axis])) - int32_t(base_.axes[axis]));
+}
+
+bool AxisCapture::Update(const RawJoystick& now) {
+  constexpr int kNoise = 2500;   // an X-plorer held still moves its tilt by about 2000
+  now_ = now;
+  int best = leader_;
+  for (int a = 0; a < now.num_axes && a < RawJoystick::kAxes; ++a) {
+    if (excluded_ >> a & 1) continue;
+    if (std::abs(int(now.axes[a]) - int(base_.axes[a])) > std::abs(peak_[a] - int(base_.axes[a]))) peak_[a] = now.axes[a];
+    if (best < 0 || Distance(a) > Distance(best) + (best == leader_ ? kNoise : 0)) best = a;
+  }
+  if (best < 0) return false;
+  const bool moved = mode_ == kHeld && std::abs(int(now.axes[best]) - anchor_) > kNoise;
+  if (best == leader_ && !moved) return false;
+  leader_ = best;
+  anchor_ = now.axes[best];
+  return true;
+}
+
+bool AxisCapture::Result(int axis_threshold, MapSource* out) const {
+  if (leader_ < 0 || Distance(leader_) <= axis_threshold) return false;
+  *out = MapSource{MapSource::kAxis, static_cast<uint8_t>(leader_), 0, base_.axes[leader_], mode_ == kPeak ? peak_[leader_] : int32_t(now_.axes[leader_])};
+  return true;
+}
+
 bool MapFromSdlMapping(const std::string& mapping, GuitarMap* out) {
   struct Target {
     const char* sdl;

@@ -79,6 +79,28 @@ PadState ApplyGuitarMap(const GuitarMap& map, const RawJoystick& raw);
 // while the player reaches for a fret.
 bool DetectSource(const RawJoystick& before, const RawJoystick& now, int axis_threshold, MapSource* out);
 
+// The mapper's second half for the whammy and the tilt: DetectSource saw an axis move; this follows every axis until the player holds still
+// and then picks the one that moved farthest. The first axis to move is not always the right one: an X-plorer's trigger axes (it has no
+// triggers) move with the neck too, some the other way on the path (FACT, 2026-12-02: a5 was learned as an inverted tilt).
+//   kPeak: an axis counts as far as it got (the whammy). kHeld: as far as it is now (the tilt: what it swings through does not count).
+class AxisCapture {
+ public:
+  enum Mode : uint8_t { kPeak, kHeld };
+  void Start(const RawJoystick& base, Mode mode, uint32_t excluded_axes);   // excluded: bit per axis that another learned control uses
+  bool Update(const RawJoystick& now);   // true: still moving (another axis leads, or kHeld and the leading one moved), so start the wait again
+  bool Result(int axis_threshold, MapSource* out) const;   // false: nothing is far enough from its base any more
+  int leader() const { return leader_; }
+
+ private:
+  int Distance(int axis) const;
+  RawJoystick base_, now_;
+  int32_t peak_[RawJoystick::kAxes] = {};
+  Mode mode_ = kPeak;
+  uint32_t excluded_ = 0;
+  int leader_ = -1;
+  int32_t anchor_ = 0;
+};
+
 std::string DescribeSource(const MapSource& s);   // "button 3", "hat 0 up", "axis 2"
 
 // The automatic map: what the core does today for a device without a map, written as a map, so the player can check it and fix one control.
