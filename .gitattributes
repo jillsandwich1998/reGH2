@@ -4,3 +4,6 @@
 *.sh text eol=lf
 AppRun text eol=lf
 *.in text eol=lf
+
+# Everything else: LF in the repository and in the working tree, on every platform (a Windows checkout without this showed every file as modified).
+* text=auto eol=lf
