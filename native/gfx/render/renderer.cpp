@@ -801,6 +801,9 @@ void Renderer::OnSwap(const uint32_t* regs, uint32_t front, uint32_t width, uint
     s.swap_ns_sum += interval;
     ++s.swap_count;
     if (interval > s.swap_ns_max) s.swap_ns_max = interval;
+    // GH2_PRESENT_DUMP=<file>: one line per presented frame, "<seconds of the host clock> <interval ms>" (frame pacing measurements)
+    static FILE* present_dump = [] { const char* p = std::getenv("GH2_PRESENT_DUMP"); return p && *p ? std::fopen(p, "w") : nullptr; }();
+    if (present_dump) std::fprintf(present_dump, "%.6f %.4f\n", static_cast<double>(t1) * 1e-9, static_cast<double>(interval) * 1e-6);
   }
   {   // a frame that took long (renderer CPU over GH2_RENDER_HITCH_MS, default 20 ms, or a swap interval over 42 ms): where the time went
     static const double hitch_ms = std::getenv("GH2_RENDER_HITCH_MS") ? std::atof(std::getenv("GH2_RENDER_HITCH_MS")) : 20.0;   // renderer CPU; a swap interval counts from 2.5 times the 60 Hz frame (the game boots at 30 fps by itself)
