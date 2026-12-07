@@ -133,6 +133,15 @@ void StartThreads(PPCContext& ctx, uint8_t* base) {
         static const double hz = std::getenv("GH2_VBLANK_HZ") ? std::max(20.0, std::min(480.0, std::atof(std::getenv("GH2_VBLANK_HZ")))) : 60.0;   // experiment: the vertical blank clock the game paces itself on
         const uint64_t interval = static_cast<uint64_t>(gpu.tick_frequency / hz);   // 60 Hz on the guest clock (it runs faster during the intro fast-forward)
         uint64_t last = gh2abi::Clock::QueryGuestTickCount();
+#ifdef _WIN32
+        // Windows: sleep_for(1ms) wakes 1 to 2 ms late, so the ticks (and with them the game's frames) came up to 2 ms early or late. With variable refresh (FreeSync,
+        // G-Sync) the monitor shows each frame when it is delivered, so that showed as uneven motion at 60 fps. Sleep to the tick's own time instead (high-resolution
+        // timer, then a short spin), on a raised priority (the console's vblank is an interrupt). GH2_VBLANK_PRECISE=0 restores the old polling.
+        static const bool precise = !(std::getenv("GH2_VBLANK_PRECISE") && std::string(std::getenv("GH2_VBLANK_PRECISE")) == "0");
+        if (precise) gh2os::RaiseCurrentThreadForAudio();
+#else
+        static const bool precise = false;   // Linux: nanosleep is accurate to a few tens of microseconds; unchanged
+#endif
         while (!gpu.stop.load()) {
           gh2rt::hooks::detail::ParkIfQuiescing();
           uint64_t now = gh2abi::Clock::QueryGuestTickCount();
@@ -143,7 +152,15 @@ void StartThreads(PPCContext& ctx, uint8_t* base) {
             last += interval;
             if (now - last > interval * 10) last = now;   // never try to catch up on a long stall
           }
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          if (!precise) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+          }
+          now = gh2abi::Clock::QueryGuestTickCount();
+          if (now - last >= interval) continue;
+          const int64_t left_ns = static_cast<int64_t>(static_cast<double>(last + interval - now) * 1e9 / gpu.tick_frequency);
+          if (left_ns > 700000) gh2os::SleepNs(std::min<int64_t>(left_ns - 500000, 2000000));   // in steps of at most 2 ms (the guest clock speeds up in the intro fast-forward)
+          else gh2os::YieldThread();   // the last half millisecond
         }
       });
   // a line every 10 s with what the processor did

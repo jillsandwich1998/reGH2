@@ -103,7 +103,7 @@ For a problem you can *see* (a wrong picture), press **F9** while it is on scree
 * The graphics memory grows as new venues and songs are loaded (textures are kept, not freed): about 1.0 GB at 4K after four songs on the test machine.
 * A short pause when a song loads, between the song screens, is part of how the game itself loads.
 * Tested in Quick Play and in Career up to the fourth venue. The later venues, Practice, co-op and DLC songs have not been played and need play-testing.
-* Windows: a source build exists (see *Building on Windows*) and reaches the title screen at 60 fps on one machine; there is no installer or release yet, and input, audio and actual play have not been verified.
+* Windows (experimental): `reGH2-Setup-<version>.exe` is on the Releases page, from 0.3.0 on (see *Windows installer*). Tested on one machine (Windows 11, AMD RX 6600 XT): Quick Play with an Xbox 360 guitar, sound, guitar mapping. Career has not been played on Windows, and the installer is not code-signed (SmartScreen may warn).
 
 ## Requirements
 
