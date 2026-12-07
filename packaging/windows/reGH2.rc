@@ -3,8 +3,8 @@
 1 ICON "reGH2.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,2,1,0
-PRODUCTVERSION 0,2,1,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS VOS_NT_WINDOWS32
@@ -16,12 +16,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "reGH2 contributors"
       VALUE "FileDescription", "reGH2 launcher (Guitar Hero II native port)"
-      VALUE "FileVersion", "0.2.1"
+      VALUE "FileVersion", "0.3.0"
       VALUE "InternalName", "reGH2"
       VALUE "LegalCopyright", "MIT licence"
       VALUE "OriginalFilename", "reGH2.exe"
       VALUE "ProductName", "reGH2"
-      VALUE "ProductVersion", "0.2.1"
+      VALUE "ProductVersion", "0.3.0"
     END
   END
   BLOCK "VarFileInfo"

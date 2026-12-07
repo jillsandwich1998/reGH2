@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (pre-release)
 
 **New**
 * Guitar mapping in the launcher (Linux: Settings > Guitar mapping; Windows: the Guitar mapping button), for guitars whose whammy, tilt or buttons the game does not see (a PS3
