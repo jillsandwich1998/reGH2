@@ -183,5 +183,5 @@ Write-Host 'compiling Setup.exe (LZMA2 on the whole folder: a few minutes)'
 if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
 $setup = Join-Path $Out "reGH2-Setup-$Version.exe"
 $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
-Set-Content (Join-Path $Out 'SHA256SUMS.txt') "$hash  reGH2-Setup-$Version.exe" -Encoding ascii
+[IO.File]::WriteAllText((Join-Path $Out 'SHA256SUMS.txt'), "$hash  reGH2-Setup-$Version.exe`n")   # LF: the release's SHA256SUMS.txt is shared with Linux (sha256sum -c rejects CRLF)
 Write-Host ("{0}  ({1:N0} MB)`r`nsha256 {2}" -f $setup, ((Get-Item $setup).Length / 1MB), $hash)
