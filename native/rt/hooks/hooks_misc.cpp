@@ -50,13 +50,20 @@ extern "C" void gh2_spin_hint() {
   // A guest thread that has been spinning for a while is really waiting (barrier, lock, timeout loop): after
   // GH2_SPIN_SLEEP_AFTER hints (default 2000, ~50 us) it sleeps GH2_SPIN_SLEEP_US microseconds per hint (default 30; 0 disables)
   // instead of burning a core. The spin counter restarts when the gap between two hints shows the thread did other work in between.
+  // Windows: off by default. Its shortest sleep (high-resolution waitable timer) lasts about 0.5 ms, not 30 us, so a thread waiting
+  // on a lock answered up to half a millisecond late and the frames came out unevenly (measured: 30 us asked, 513 us median;
+  // players saw the uneven motion in blind tests). Only the pause and the yield remain there.
   static const unsigned sleep_after = [] {
     const char* e = getenv("GH2_SPIN_SLEEP_AFTER");
     return e ? unsigned(atoi(e)) : 2000u;
   }();
   static const long sleep_ns = [] {
     const char* e = getenv("GH2_SPIN_SLEEP_US");
+#ifdef _WIN32
+    return (e ? atol(e) : 0L) * 1000L;
+#else
     return (e ? atol(e) : 30L) * 1000L;
+#endif
   }();
   thread_local unsigned n = 0, spins = 0;
   thread_local uint64_t last = 0;
